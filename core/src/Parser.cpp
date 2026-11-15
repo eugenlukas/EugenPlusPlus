@@ -1,5 +1,6 @@
 #include "Parser.hpp"
 #include <algorithm>
+#include <unordered_set>
 #include <fmt/core.h>
 #include <fmt/color.h>
 
@@ -170,10 +171,10 @@ ParseResult Parser::Statement()
 	        attrRes.RegisterAdvancement();
 	    }
 
-		const bool isStruct = currentToken.Matches(TT_KEYWORD, "struct");
-	    if (!attrRes.HasError() && (isStruct || IsMethodDeclStart()))
+		// method attributes
+	    if (!attrRes.HasError() && IsMethodDeclStart())
 	    {
-	        std::shared_ptr<Node> def = res.Register(isStruct ? StructDef() : FuncDef());
+	        std::shared_ptr<Node> def = res.Register(FuncDef());
 	        if (res.HasError())
 	            return res;
 
@@ -197,6 +198,15 @@ ParseResult Parser::Statement()
 			return res;
 
 		return res.Success(importStatement);
+	}
+
+	if (IsStructDeclStart())
+	{
+		std::shared_ptr<Node> structDef = res.Register(StructDef());
+		if (res.HasError())
+			return res;
+
+		return res.Success(structDef);
 	}
 
 	if (IsMethodDeclStart())
@@ -318,20 +328,61 @@ ParseResult Parser::ExternStatement()
 	return res.Success(std::make_unique<ExternNode>(moduleAlias, functionName, signature, posStart, currentToken.GetPosEnd().Copy()));
 }
 
+namespace
+{
+	// names of struct types seen so far, so 'name :: Color = ...' can be told apart from the field assignment 'name::field = ...'
+	std::unordered_set<std::string>& KnownStructNames()
+	{
+		static std::unordered_set<std::string> names;
+		return names;
+	}
+
+	bool IsKnownTypeName(const std::string& name)
+	{
+		static const std::unordered_set<std::string> builtin = {
+			"bool", "char", "string", "int", "float", "double", "void",
+			"i8", "u8", "i16", "u16", "i32", "u32", "i64", "u64", "f16", "f32", "f64"
+		};
+		return builtin.count(name) > 0 || KnownStructNames().count(name) > 0;
+	}
+}
+
 ParseResult Parser::Expr()
 {
 	ParseResult res;
 
+	// 'name :: type = value' declares a public variable, Token-wise it looks exactly like the field assignment 'name::field = value',
+	// so it only counts as a declaration when what follows '::' is 'var' or a known type name
+	auto isPublicVarDecl = [this]() -> bool
+	{
+		if (currentToken.GetType() != TT_IDENTIFIER || Peek(1).GetType() != TT_DBLCOLON)
+			return false;
+
+		Token typeTok = Peek(2);
+		if (typeTok.Matches(TT_KEYWORD, "var"))
+			return true;
+
+		if (typeTok.GetType() != TT_IDENTIFIER || !std::holds_alternative<std::string>(typeTok.GetValue()))
+			return false;
+
+		const std::string next = Peek(3).GetType();
+		return IsKnownTypeName(std::get<std::string>(typeTok.GetValue())) && (next == TT_EQ || next == TT_LSQUARE);
+	};
+
 	// Handle var declaration
-	if (currentToken.GetType() == TT_IDENTIFIER && Peek().GetType() == TT_COLON)
+	if (currentToken.GetType() == TT_IDENTIFIER && (Peek().GetType() == TT_COLON || isPublicVarDecl()))
 	{
 		Token varName = currentToken;
+		bool isPublic = false;
 
 		Advance();
 		res.RegisterAdvancement();
 
-		if (currentToken.GetType() != TT_COLON)
-			return res.Failure(std::make_unique<InvalidSyntaxError>(currentToken.GetPosStart(), currentToken.GetPosEnd(), "Expected ':'"));
+		if (currentToken.GetType() == TT_DBLCOLON)
+			isPublic = true;
+
+		if (currentToken.GetType() != TT_COLON && !isPublic)
+			return res.Failure(std::make_unique<InvalidSyntaxError>(currentToken.GetPosStart(), currentToken.GetPosEnd(), "Expected ':' or '::' to declare a variable as public"));
 
 		Advance();
 		res.RegisterAdvancement();
@@ -358,7 +409,7 @@ ParseResult Parser::Expr()
 					inferredType = "char";
 			}
 
-			return res.Success(std::make_shared<VarAssignNode>(varName, expr, true, std::nullopt, inferredType));
+			return res.Success(std::make_shared<VarAssignNode>(varName, expr, true, isPublic, std::nullopt, inferredType));
 		}
 
 		// check if var type is validly typed
@@ -390,14 +441,16 @@ ParseResult Parser::Expr()
 			if (res.HasError())
 				return res;
 			else
-				return res.Success(std::make_shared<VarAssignNode>(varName, expr, true, std::nullopt, strictVarType));
+				return res.Success(std::make_shared<VarAssignNode>(varName, expr, true, isPublic, std::nullopt, strictVarType));
 		}
 		else // no direct assignment
 			return res.Failure(std::make_unique<InvalidSyntaxError>(currentToken.GetPosStart(), currentToken.GetPosEnd(), "Variables must be initialized"));
 	}
 
-	// Handle indexed assignment
-	if (currentToken.GetType() == TT_IDENTIFIER && Peek().GetType() == TT_LSQUARE)
+	// Handle indexed assignment: 'a[i] = x' and 'stuff::arr[i] = x'
+	const bool plainIndex = currentToken.GetType() == TT_IDENTIFIER && Peek(1).GetType() == TT_LSQUARE;
+	const bool fieldIndex = currentToken.GetType() == TT_IDENTIFIER && Peek(1).GetType() == TT_DBLCOLON && Peek(2).GetType() == TT_IDENTIFIER && Peek(3).GetType() == TT_LSQUARE;
+	if (plainIndex || fieldIndex)
 	{
 		std::optional<std::shared_ptr<Node>> indexAssign = res.TryRegister(IndexAssignStatement());
 		if (indexAssign.has_value())
@@ -425,7 +478,7 @@ ParseResult Parser::Expr()
 		if (res.HasError())
 			return res;
 		else
-			return res.Success(std::make_shared<VarAssignNode>(varName, expr, false, std::nullopt));
+			return res.Success(std::make_shared<VarAssignNode>(varName, expr, false, false, std::nullopt));
 	}
 
 	std::vector<std::pair<std::string, std::string>> ops = {
@@ -606,20 +659,26 @@ ParseResult Parser::Atom()
 		
 		Token varNameTok = tok;
 
-		// Handle Test::func1 and Test::varA = 100 pattern
+		// Handle Test::func1 and Test::varA = 100 pattern and longer paths like s::names::append
 		if (currentToken.GetType() == TT_DBLCOLON)
 		{
-			Advance();
-			res.RegisterAdvancement();
+			std::optional<std::string> namespaceName = std::nullopt;
 
-			if (currentToken.GetType() != TT_IDENTIFIER)
-				return res.Failure(std::make_unique<InvalidSyntaxError>(currentToken.GetPosStart(), currentToken.GetPosEnd(), "Expected identifier after '::'"));
+			while (currentToken.GetType() == TT_DBLCOLON)
+			{
+				Advance();
+				res.RegisterAdvancement();
 
-			std::optional<std::string> namespaceName = std::get<std::string>(varNameTok.GetValue());
-			varNameTok = currentToken;
+				if (currentToken.GetType() != TT_IDENTIFIER)
+					return res.Failure(std::make_unique<InvalidSyntaxError>(currentToken.GetPosStart(), currentToken.GetPosEnd(), "Expected identifier after '::'"));
 
-			Advance();
-			res.RegisterAdvancement();
+				const std::string previous = std::get<std::string>(varNameTok.GetValue());
+				namespaceName = namespaceName.has_value() ? namespaceName.value() + "::" + previous : previous;
+				varNameTok = currentToken;
+
+				Advance();
+				res.RegisterAdvancement();
+			}
 
 			if (currentToken.GetType() != TT_EQ)
 				return res.Success(std::make_unique<VarAccessNode>(varNameTok, namespaceName));
@@ -633,7 +692,7 @@ ParseResult Parser::Atom()
 				if (res.HasError())
 					return res;
 				else
-					return res.Success(std::make_shared<VarAssignNode>(varNameTok, expr, false, namespaceName));
+					return res.Success(std::make_shared<VarAssignNode>(varNameTok, expr, false, false, namespaceName));
 			}
 		}
 
@@ -692,12 +751,7 @@ ParseResult Parser::Atom()
 		return res.Success(funcDef);
 	}
 	else if (tok.Matches(TT_KEYWORD, "struct"))
-	{
-		std::shared_ptr<Node> structDef = res.Register(StructDef());
-		if (res.HasError())
-			return res;
-		return res.Success(structDef);
-	}
+		return res.Failure(std::make_unique<InvalidSyntaxError>(tok.GetPosStart(), tok.GetPosEnd(), "Structs are declared as 'Name : struct'"));
 
 	return res.Failure(std::make_unique<InvalidSyntaxError>(tok.GetPosStart(), tok.GetPosEnd(), "Expected int, float, identifier, '+', '-', '(', '[', 'if', 'for', 'while', 'func' or 'struct'"));
 }
@@ -754,9 +808,26 @@ ParseResult Parser::IndexAssignStatement()
 		return res.Failure(std::make_unique<InvalidSyntaxError>(currentToken.GetPosStart(), currentToken.GetPosEnd(), "Expected identifier"));
 
 	Token varName = currentToken;
+	std::optional<std::string> namespaceName = std::nullopt;
 
 	Advance();
 	res.RegisterAdvancement();
+
+	// 'stuff::arr[i] = x': the struct variable is the namespace, the field is the name
+	if (currentToken.GetType() == TT_DBLCOLON)
+	{
+		Advance();
+		res.RegisterAdvancement();
+
+		if (currentToken.GetType() != TT_IDENTIFIER)
+			return res.Failure(std::make_unique<InvalidSyntaxError>(currentToken.GetPosStart(), currentToken.GetPosEnd(), "Expected field name after '::'"));
+
+		namespaceName = std::get<std::string>(varName.GetValue());
+		varName = currentToken;
+
+		Advance();
+		res.RegisterAdvancement();
+	}
 
 	if (currentToken.GetType() != TT_LSQUARE)
 		return res.Failure(std::make_unique<InvalidSyntaxError>(currentToken.GetPosStart(), currentToken.GetPosEnd(), "Expected '['"));
@@ -784,13 +855,25 @@ ParseResult Parser::IndexAssignStatement()
 	if (res.HasError())
 		return res;
 
-	std::shared_ptr<Node> listNode = std::make_shared<VarAccessNode>(varName, std::nullopt);
+	std::shared_ptr<Node> listNode = std::make_shared<VarAccessNode>(varName, namespaceName);
 	return res.Success(std::make_shared<IndexAssignNode>(listNode, indexExpr, valueExpr, posStart, currentToken.GetPosEnd().Copy()));
 }
 
 ParseResult Parser::ArraySuffix(std::string &typeName)
 {
     ParseResult res;
+
+	// 'alias::Struct': a type directly followed by '::' names a struct of a module
+	while (currentToken.GetType() == TT_DBLCOLON && Peek(1).GetType() == TT_IDENTIFIER)
+	{
+		Advance();
+		res.RegisterAdvancement();
+
+		typeName += "::" + std::get<std::string>(currentToken.GetValue());
+
+		Advance();
+		res.RegisterAdvancement();
+	}
 
 	if (currentToken.GetType() != TT_LSQUARE)
 		return res.Success(nullptr);
@@ -1014,6 +1097,9 @@ ParseResult Parser::ForExpr()
 	if (!currentToken.Matches(TT_KEYWORD, "for"))
 		return res.Failure(std::make_unique<InvalidSyntaxError>(currentToken.GetPosStart(), currentToken.GetPosEnd(), "Expected 'for'"));
 
+	Position loopPosStart = currentToken.GetPosStart();
+	Position loopPosEnd = currentToken.GetPosEnd();
+
 	Advance();
 	res.RegisterAdvancement();
 
@@ -1063,10 +1149,25 @@ ParseResult Parser::ForExpr()
 	Advance();
 	res.RegisterAdvancement();
 
-	if (currentToken.GetType() == TT_NEWLINE)
+	if (currentToken.GetType() == TT_NEWLINE) 
 	{
 		Advance();
 		res.RegisterAdvancement();
+
+		while (currentToken.GetType() == TT_NEWLINE)
+		{
+			Advance();
+			res.RegisterAdvancement();
+		}
+
+		if (currentToken.GetType() == TT_RCURLYBRACKET)
+		{
+			Advance();
+			res.RegisterAdvancement();
+
+			m_warnings.push_back(Warning(loopPosStart, loopPosEnd, "For loop has empty body\n"));
+			return res.Success(std::make_unique<ForNode>(varName, startValue, endValue, stepValue, nullptr, true));
+		}
 
 		std::shared_ptr<Node> body = res.Register(Statements());
 		if (res.HasError())
@@ -1095,6 +1196,9 @@ ParseResult Parser::WhileExpr()
 	if (!currentToken.Matches(TT_KEYWORD, "while"))
 		return res.Failure(std::make_unique<InvalidSyntaxError>(currentToken.GetPosStart(), currentToken.GetPosEnd(), "Expected 'while'"));
 
+	Position loopPosStart = currentToken.GetPosStart();
+	Position loopPosEnd = currentToken.GetPosEnd();
+
 	Advance();
 	res.RegisterAdvancement();
 
@@ -1112,6 +1216,21 @@ ParseResult Parser::WhileExpr()
 	{
 		Advance();
 		res.RegisterAdvancement();
+
+		while (currentToken.GetType() == TT_NEWLINE)
+		{
+			Advance();
+			res.RegisterAdvancement();
+		}
+
+		if (currentToken.GetType() == TT_RCURLYBRACKET)
+		{
+			Advance();
+			res.RegisterAdvancement();
+
+			m_warnings.push_back(Warning(loopPosStart, loopPosEnd, "While loop has empty body\n"));
+			return res.Success(std::make_shared<WhileNode>(condition, nullptr, true));
+		}
 
 		std::shared_ptr<Node> body = res.Register(Statements());
 		if (res.HasError())
@@ -1141,6 +1260,7 @@ ParseResult Parser::FuncDef(bool anonymous)
 	Position methodPosEnd;
 
 	std::optional<Token> varNameTok;
+	bool isPublic = false;
 
 	if (anonymous)
 	{
@@ -1206,7 +1326,9 @@ ParseResult Parser::FuncDef(bool anonymous)
 
 	// ': type' strict, ': var' compiler guesses, nothing = ': void' + warning
 	std::string returnTypeName;
-	if (currentToken.GetType() == TT_COLON) // check return type
+	if (currentToken.GetType() == TT_DBLCOLON)
+		isPublic = true;
+	if (currentToken.GetType() == TT_COLON || isPublic) // check return type
 	{
 		Advance();
 		res.RegisterAdvancement();
@@ -1227,7 +1349,8 @@ ParseResult Parser::FuncDef(bool anonymous)
 	else
 	{
 		returnTypeName = "void";
-		m_warnings.push_back(Warning(methodPosStart, methodPosEnd, "Mmethod '" + methodName + "' has no return type and is treated as ': void'\n"));
+		isPublic = false;
+		m_warnings.push_back(Warning(methodPosStart, methodPosEnd, "Method '" + methodName + "' has no return type and is treated as a private ': void'\n"));
 	}
 
 	const bool isProcedure = (returnTypeName == "void");
@@ -1246,7 +1369,7 @@ ParseResult Parser::FuncDef(bool anonymous)
 		if (res.HasError())
 			return res;
 
-		return res.Success(std::make_shared<FuncDefNode>(varNameTok, argNameToks, returnTypeName, body, !isProcedure));
+		return res.Success(std::make_shared<FuncDefNode>(varNameTok, argNameToks, returnTypeName, body, !isProcedure, isPublic));
 	}
 	
 	if (currentToken.GetType() != TT_NEWLINE)
@@ -1280,7 +1403,7 @@ ParseResult Parser::FuncDef(bool anonymous)
 	Advance();
 	res.RegisterAdvancement();
 
-	return res.Success(std::make_shared<FuncDefNode>(varNameTok, argNameToks, returnTypeName, body, false));
+	return res.Success(std::make_shared<FuncDefNode>(varNameTok, argNameToks, returnTypeName, body, false, isPublic));
 }
 
 // "[ref] name : type [= default]" parameter
@@ -1339,87 +1462,167 @@ ParseResult Parser::FuncArg(ArgNameToken &outArg)
 	return res.Success(nullptr);
 }
 
-// "funcName(", starts a method declaration, not a call, when it is followed by something only a parameter list has
+// "funcName(", starts a method declaration, not a call, when the whole parameter list has the shape of one:
+//   ( [ref] IDENTIFIER ':' type ['=' default] , ... )     or an empty list followed by ':' or '->'
 bool Parser::IsMethodDeclStart()
 {
-    if (currentToken.GetType() != TT_IDENTIFIER || Peek(1).GetType() != TT_LPAREN)
+	if (currentToken.GetType() != TT_IDENTIFIER || Peek(1).GetType() != TT_LPAREN)
 		return false;
 
-	Token first = Peek(2);
+	int i = 2;
 
-	if (first.GetType() == TT_RPAREN) // 'name()' is only a declaration when ':' or '->' follows
-		return Peek(3).GetType() == TT_COLON || Peek(3).GetType() == TT_ARROW;
+	if (Peek(i).GetType() == TT_RPAREN) // 'name()' is only a declaration when ':' or '->' follows
+	{
+		const std::string nextType = Peek(i + 1).GetType();
+		return nextType == TT_COLON || nextType == TT_DBLCOLON || nextType == TT_ARROW;
+	}
 
-	if (first.Matches(TT_KEYWORD, "ref"))
-		return true;
+	while (tokIdx + i < (int)tokens.size())
+	{
+		if (Peek(i).Matches(TT_KEYWORD, "ref"))
+			++i;
 
-	return first.GetType() == TT_IDENTIFIER && Peek(3).GetType() == TT_COLON;
+		// IDENTIFIER ':' type
+		if (Peek(i).GetType() != TT_IDENTIFIER || Peek(i + 1).GetType() != TT_COLON)
+			return false;
+		i += 2;
+
+		const std::string typeTokType = Peek(i).GetType();
+		if (typeTokType != TT_IDENTIFIER && typeTokType != TT_KEYWORD)
+			return false;
+		++i;
+
+		while (Peek(i).GetType() == TT_DBLCOLON && Peek(i + 1).GetType() == TT_IDENTIFIER) // 'alias::Struct'
+			i += 2;
+
+		if (Peek(i).GetType() == TT_LSQUARE) // 'int[5]' / 'int[dyn]'
+			i += 3;
+
+		if (Peek(i).GetType() == TT_EQ) // default value: skip to the ',' or ')' that ends this parameter
+		{
+			int depth = 0;
+			for (++i; tokIdx + i < (int)tokens.size(); ++i)
+			{
+				const std::string t = Peek(i).GetType();
+				if (t == TT_LPAREN || t == TT_LSQUARE)
+					++depth;
+				else if (t == TT_RPAREN || t == TT_RSQUARE)
+				{
+					if (depth == 0)
+						break;
+					--depth;
+				}
+				else if (t == TT_COMMA && depth == 0)
+					break;
+				else if (t == TT_NEWLINE || t == TT_EOF)
+					return false;
+			}
+		}
+
+		if (Peek(i).GetType() == TT_COMMA)
+		{
+			++i;
+			continue;
+		}
+
+		return Peek(i).GetType() == TT_RPAREN;
+	}
+
+	return false;
 }
 
 ParseResult Parser::StructDef()
 {
 	ParseResult res;
 
-	if (!currentToken.Matches(TT_KEYWORD, "struct"))
-		return res.Failure(std::make_unique<InvalidSyntaxError>(currentToken.GetPosStart(), currentToken.GetPosEnd(), "Expected 'struct'"));
+	if (!IsStructDeclStart())
+		return res.Failure(std::make_unique<InvalidSyntaxError>(currentToken.GetPosStart(), currentToken.GetPosEnd(), "Expected 'Name : struct'"));
 
-	Advance();
-	res.RegisterAdvancement();
+	Token varNameTok = currentToken;
+	const bool isPublic = Peek(1).GetType() == TT_DBLCOLON; // 'Name :: struct'
+	KnownStructNames().insert(std::get<std::string>(varNameTok.GetValue()));
 
-	Token varNameTok;
-	if (currentToken.GetType() == TT_IDENTIFIER)
-		varNameTok = currentToken;
-	else
-		return res.Failure(std::make_unique<InvalidSyntaxError>(currentToken.GetPosStart(), currentToken.GetPosEnd(), "Expected identifier"));
-
-	Advance();
-	res.RegisterAdvancement();
+	// name, ':' and 'struct'
+	for (size_t i = 0; i < 3; ++i)
+	{
+		Advance();
+		res.RegisterAdvancement();
+	}
 
 	if (currentToken.GetType() != TT_NEWLINE)
-		return res.Failure(std::make_unique<InvalidSyntaxError>(currentToken.GetPosStart(), currentToken.GetPosEnd(), "Expected NEWLINE"));
-
-	Advance();
-	res.RegisterAdvancement();
+		return res.Failure(std::make_unique<InvalidSyntaxError>(currentToken.GetPosStart(), currentToken.GetPosEnd(), "Expected NEWLINE after 'struct'"));
 
 	std::vector<StructAttributeToken> attributeToks;
 
-	while (currentToken.GetType() == TT_IDENTIFIER)
+	while (true)
 	{
-		std::string attributeType = "";
-		std::string attributeName = "";
-
+		while (currentToken.GetType() == TT_NEWLINE)
+		{
+			Advance();
+			res.RegisterAdvancement();
+		}
+		
 		if (currentToken.GetType() != TT_IDENTIFIER)
-			return res.Failure(std::make_unique<InvalidSyntaxError>(currentToken.GetPosStart(), currentToken.GetPosEnd(), "Expected type as identifier"));
-		else
-			attributeType = std::get<std::string>(currentToken.GetValue());
+			break;
+
+		const std::string fieldName = std::get<std::string>(currentToken.GetValue());
+		for (const auto& existing : attributeToks)
+			if (existing.attributeName == fieldName)
+				return res.Failure(std::make_unique<InvalidSyntaxError>(currentToken.GetPosStart(), currentToken.GetPosEnd(), "Duplicate field '" + fieldName + "'"));
 
 		Advance();
 		res.RegisterAdvancement();
 
-		if (currentToken.GetType() != TT_IDENTIFIER)
-			return res.Failure(std::make_unique<InvalidSyntaxError>(currentToken.GetPosStart(), currentToken.GetPosEnd(), "Expected identifier"));
-		else
-			attributeName = std::get<std::string>(currentToken.GetValue());
+		if (currentToken.GetType() != TT_COLON)
+			return res.Failure(std::make_unique<InvalidSyntaxError>(currentToken.GetPosStart(), currentToken.GetPosEnd(), "Expected ':' after the field name '" + fieldName + "'"));
 
 		Advance();
 		res.RegisterAdvancement();
+
+		if (!currentToken.HasValue() || !std::holds_alternative<std::string>(currentToken.GetValue()))
+			return res.Failure(std::make_unique<InvalidSyntaxError>(currentToken.GetPosStart(), currentToken.GetPosEnd(), "Expected the type of field '" + fieldName + "'"));
+
+		std::string fieldType = std::get<std::string>(currentToken.GetValue());
+
+		Advance();
+		res.RegisterAdvancement();
+
+		res.Register(ArraySuffix(fieldType)); // 'i8[3]'
+		if (res.HasError())
+			return res;
+
+		std::shared_ptr<Node> defaultValue = nullptr;
+		if (currentToken.GetType() == TT_EQ)
+		{
+			Advance();
+			res.RegisterAdvancement();
+
+			defaultValue = res.Register(Expr());
+			if (res.HasError())
+				return res;
+		}
 
 		if (currentToken.GetType() != TT_NEWLINE)
-			return res.Failure(std::make_unique<InvalidSyntaxError>(currentToken.GetPosStart(), currentToken.GetPosEnd(), "Expected NEWLINE"));
+			return res.Failure(std::make_unique<InvalidSyntaxError>(currentToken.GetPosStart(), currentToken.GetPosEnd(), "Expected NEWLINE after field '" + fieldName + "'"));
 
 		Advance();
 		res.RegisterAdvancement();
 
-		attributeToks.push_back(StructAttributeToken(attributeType, attributeName));
+		attributeToks.push_back(StructAttributeToken(fieldType, fieldName, defaultValue));
 	}
 
 	if (currentToken.GetType() != TT_RCURLYBRACKET)
-		return res.Failure(std::make_unique<InvalidSyntaxError>(currentToken.GetPosStart(), currentToken.GetPosEnd(), "Expected '}'"));
+		return res.Failure(std::make_unique<InvalidSyntaxError>(currentToken.GetPosStart(), currentToken.GetPosEnd(), "Expected a field ('name : type') or '}'"));
 
 	Advance();
 	res.RegisterAdvancement();
 
-	return res.Success(std::make_shared<StructDefNode>(varNameTok, attributeToks));
+	return res.Success(std::make_shared<StructDefNode>(varNameTok, attributeToks, isPublic));
+}
+
+bool Parser::IsStructDeclStart()
+{
+    return currentToken.GetType() == TT_IDENTIFIER && (Peek(1).GetType() == TT_COLON || Peek(1).GetType() == TT_DBLCOLON) && Peek(2).Matches(TT_KEYWORD, "struct");
 }
 
 ParseResult Parser::AttributeList()

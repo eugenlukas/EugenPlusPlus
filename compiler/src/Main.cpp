@@ -1,14 +1,17 @@
 #include <iostream>
-#include "Lexer.hpp"
-#include "Helper.hpp"
 #include <string>
-#include "Parser.hpp"
 #include <fstream>
 #include <filesystem>
 #include <algorithm>
-#include <Compiler.hpp>
+#include <chrono>
 #include <fmt/core.h>
 #include <fmt/color.h>
+#include "Lexer.hpp"
+#include "Helper.hpp"
+#include "Parser.hpp"
+#include "Compiler.hpp"
+
+using namespace std::chrono_literals;
 
 int main(int argc, char** argv)
 {
@@ -46,6 +49,9 @@ int main(int argc, char** argv)
     // info
     fmt::print(fmt::fg(fmt::color::cyan) | fmt::emphasis::bold, "Compiling");
     std::cout << " \"" << filepath.string() << "\"\n";
+
+    // start timer
+    auto t1 = std::chrono::high_resolution_clock::now();
 
     // Generate tokens
     Lexer lexer(std::filesystem::path(argv[1]).filename().string(), text);
@@ -85,15 +91,22 @@ int main(int argc, char** argv)
     Compiler compiler(bareMetal);
     compiler.SetMainFilepath(filepath.string());
     bool success = compiler.GenerateIR(ast.GetNode(), dumpIR);
+
+    auto t2 = std::chrono::high_resolution_clock::now();
+    std::chrono::duration<double, std::milli> ms_duration = t2 - t1;
+    bool useSeconds = ms_duration > 1s;
+    std::string timeString = useSeconds ? std::to_string(ms_duration.count()  / 1000) + "s." : std::to_string(ms_duration.count()) + "ms.";
+
     if (!success)
     {
-        std::cerr << "Compilation aborted due to invalid generated IR.\n";
+        std::cerr << "Compilation aborted due to invalid generated IR in " << timeString << "\n";
         return 1;
     }
     else
     {
-        fmt::print(fmt::fg(fmt::color::dark_green) | fmt::emphasis::bold, "Compiled");
-        std::cout << " \"" << filepath.string() << "\"\n";
+        std::string text("Compiled ");
+        fmt::print(fmt::fg(fmt::color::lime_green) | fmt::emphasis::bold, text);
+        std::cout << "\"" << filepath.string() << "\" in " + timeString + "\n";
     }
     compiler.EmitObjectFile(absoluteFilepathNoEndfileExtension.string() + ".o");
     if(!bareMetal && !Helper::argv_has(argc, argv, "--o"))

@@ -18,10 +18,12 @@ struct ArgNameToken
 
 struct StructAttributeToken
 {
-	StructAttributeToken(std::string attributeType, std::string attributeName) : attributeType(attributeType), attributeName(attributeName) {}
+	StructAttributeToken(std::string attributeType, std::string attributeName, std::shared_ptr<Node> defaultValueNode = nullptr)
+		: attributeType(attributeType), attributeName(attributeName), defaultValueNode(std::move(defaultValueNode)) {}
 
 	std::string attributeType;
 	std::string attributeName;
+	std::shared_ptr<Node> defaultValueNode; // nullptr = no default
 };
 
 struct FuncAttribute
@@ -38,9 +40,12 @@ public:
 	virtual Position GetPosEnd() { return posEnd; }
 	virtual ~Node() = default;
 
+	bool GetIsAllowedAtTopLevel() { return isAllowedAtTopLevel; }
+
 protected:
 	Position posStart;
 	Position posEnd;
+	bool isAllowedAtTopLevel = false;
 };
 
 class IfCase
@@ -119,23 +124,25 @@ private:
 class VarAssignNode : public Node
 {
 public:
-	VarAssignNode(Token varNameTok, std::shared_ptr<Node> node, bool isDeclaration, std::optional<std::string> namespaceName, std::optional<std::string> strictVarDatatype = std::nullopt);
+	VarAssignNode(Token varNameTok, std::shared_ptr<Node> node, bool isDeclaration, bool isPublic, std::optional<std::string> namespaceName, std::optional<std::string> strictVarDatatype = std::nullopt);
 
 	std::string Repr() override;
 	Token GetVarNameToken() { return varNameTok; }
 	std::shared_ptr<Node> GetValueNode() { return node; }
 	std::optional<std::string> GetStrictVarDatatype() { return strictVarDatatype; }
-	bool GetIsDeclaration() { return isDeclaration; }
 	std::optional<std::string> GetNamespaceName() { return namespaceName; }
-
-	bool GetIsNamespaced() const { return namespaceName.has_value(); }
+	
+	const bool GetIsDeclaration() const { return isDeclaration; }
+	const bool GetIsPublic() const { return isPublic; }
+	const bool GetIsNamespaced() const { return namespaceName.has_value(); }
 
 private:
 	Token varNameTok;
 	std::shared_ptr<Node> node;
 	std::optional<std::string> strictVarDatatype;
-	bool isDeclaration;
 	std::optional<std::string> namespaceName;
+	bool isDeclaration;
+	bool isPublic;
 };
 
 class BinOpNode : public Node
@@ -223,13 +230,14 @@ private:
 class FuncDefNode : public Node
 {
 public:
-	FuncDefNode(std::optional<Token> varNameTok, std::vector<ArgNameToken> argNameToks, std::optional<std::string> returnTypeName, std::shared_ptr<Node> bodyNode, bool shouldAutoReturn);
+	FuncDefNode(std::optional<Token> varNameTok, std::vector<ArgNameToken> argNameToks, std::optional<std::string> returnTypeName, std::shared_ptr<Node> bodyNode, bool shouldAutoReturn, bool isPublic);
 
 	std::string Repr() override;
 	std::optional<Token> GetVarNameTok() { return varNameTok; }
 	const std::vector<ArgNameToken>& ArgNameToks() const { return argNameToks; }
 	std::shared_ptr<Node> GetBodyNode() { return bodyNode; }
 	bool GetShouldAutoReturn() const { return shouldAutoReturn; }
+	const bool GetIsPublic() const { return isPublic; }
 
 	void SetAttributes(std::vector<FuncAttribute> attrs) { attributes = std::move(attrs); }
 	const std::vector<FuncAttribute>& GetAttributes() const { return attributes; }
@@ -241,6 +249,7 @@ private:
 	std::vector<ArgNameToken> argNameToks;
 	std::shared_ptr<Node> bodyNode;
 	bool shouldAutoReturn;
+	bool isPublic;
 
 	std::vector<FuncAttribute> attributes;
 	std::optional<std::string> returnTypeName;
@@ -365,13 +374,15 @@ private:
 class StructDefNode : public Node
 {
 public:
-	StructDefNode(Token varNameTok, std::vector<StructAttributeToken> attributeToks);
+	StructDefNode(Token varNameTok, std::vector<StructAttributeToken> attributeToks, bool isPublic = false);
 
 	std::string Repr() override;
 	Token GetVarNameTok() { return varNameTok; }
 	const std::vector<StructAttributeToken>& GetAttributeToks() const { return attributeToks; }
+	bool GetIsPublic() const { return isPublic; }
 
 private:
 	Token varNameTok;
 	std::vector<StructAttributeToken> attributeToks;
+	bool isPublic = false;
 };

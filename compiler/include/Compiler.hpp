@@ -34,9 +34,14 @@
 
 struct VarInfo
 {
-    llvm::AllocaInst* alloca;
-    bool isHeapAllocated;
+    llvm::AllocaInst* alloca = nullptr;
+    bool isHeapAllocated = false;
     std::string langType = ""; // declared source type ("char", "bool"), "" means not tracked and it makes it fall back to LLVM Type
+    llvm::GlobalVariable* global = nullptr; // top-level var (alloca is nullptr then)
+    bool isPublic = false;
+
+    llvm::Value* Ptr() const { return global ? static_cast<llvm::Value*>(global) : static_cast<llvm::Value*>(alloca); }
+    llvm::Type* Type() const { return global ? global->getValueType() : alloca->getAllocatedType(); }
 };
 
 struct ArrayTypeInfo
@@ -69,6 +74,7 @@ struct FunctionInfo
     std::vector<std::string> paramTypeNames;
     std::vector<bool> paramByRef;
     std::optional<ArrayTypeInfo> returnArrayInfo; // set when the declared return type is an array
+    bool isPublic = false;
 };
 
 // Bundles everything the compiler needs to know about struct definitions
@@ -76,6 +82,8 @@ struct StructRegistry
 {
     // struct name - llvm named struct type
     std::unordered_map<std::string, llvm::StructType*> types;
+    // structs declared with '::' ('Name :: struct'); only relevant for the registry of a module
+    std::unordered_set<std::string> publicTypes;
     // struct name - ordered attribute list
     std::unordered_map<std::string, std::vector<StructAttributeToken>> fields;
     // Variable name - struct name
@@ -83,6 +91,34 @@ struct StructRegistry
 
     bool HasType(const std::string& name) const { return types.count(name) > 0; }
     bool IsStructVar(const std::string& varName) const { return varToType.count(varName) > 0; }
+    static bool IsListType(const std::string& t) { return t.size() > 5 && t.compare(t.size() - 5, 5, "[dyn]") == 0; }
+
+    // true if any field is a '[dyn]' list: such a struct owns heap buffers
+    bool HasListFields(const std::string& typeName) const
+    {
+        auto it = fields.find(typeName);
+        if (it == fields.end())
+            return false;
+
+        for (const auto& f : it->second)
+            if (IsListType(f.attributeType))
+                return true;
+
+        return false;
+    }
+
+    // LLVM index of the hidden length slot of list field 'fieldIdx' (-1 if that field is not a list)
+    int ListLenIndex(const std::string& typeName, int fieldIdx) const
+    {
+    	const auto& fs = fields.at(typeName);
+    	if (!IsListType(fs[fieldIdx].attributeType))
+    		return -1;
+    	int before = 0;
+    	for (int i = 0; i < fieldIdx; ++i)
+    		if (IsListType(fs[i].attributeType))
+    			++before;
+    	return (int)fs.size() + before;
+    }
 };
 
 struct LoopContext
@@ -108,8 +144,9 @@ struct LinkedLibrary
 // # module'd file, keyed by its alias
 struct ProgramModule
 {
-    std::unordered_map<std::string, FunctionInfo> functions;
-    std::unordered_map<std::string, VarInfo> variables; // top-level/global variables
+    std::unordered_map<std::string, FunctionInfo> functions; // public functions
+    std::unordered_map<std::string, VarInfo> variables; // public top-level/global variables
+    StructRegistry structs; // public ones are also registered in the importer as 'alias::Name'
 };
 
 struct RuntimeFunctions
@@ -195,7 +232,7 @@ private:
     bool m_hadError = false;
 
 private:
-    llvm::Value* CompileNode(std::shared_ptr<Node> node);
+    llvm::Value* CompileNode(std::shared_ptr<Node> node, bool skipAllowedTopLevel = false);
     llvm::Value* Compile_NumberNode(NumberNode* node);
     llvm::Value* Compile_StringNode(StringNode* node);
     llvm::Value* Compile_ListNode(ListNode* node);
@@ -234,10 +271,9 @@ private:
     void EmitReturnLenWriteBack(std::shared_ptr<Node> returnedNode);
     llvm::Value* CopyToTemp(llvm::Type* ty, llvm::Value* srcPtr, const std::string& name);
 
-    // flattens m_scopes into a single name→VarInfo map so we can snapshot all currently visible variables before compiling a module and diff afterwards
-    std::unordered_map<std::string, VarInfo> CollectAllVariables() const;
     void FreeLocalHeapValues();
     void FreeHeapValuesForReturn(const VarInfo* keep, llvm::Value* retVal);
+    void FreeStructListFields(const std::string &name, const VarInfo &info);
 
     // recursively scans a function body for any "paramName::field" access or assignment. Returns the struct type name whose fields match, or "" if the parameter is not used as a struct inside this body.
     std::string ScanForStructParamUsage(const std::string& paramName, std::shared_ptr<Node> body);
@@ -262,6 +298,7 @@ private:
     llvm::Type* StringToLLVMType(const std::string& typeName);
     llvm::Type* TryStringToLLVMType(const std::string &typeName);
     std::string LLVMTypeToString(llvm::Type *type);
+    bool ReportPrivateModuleStruct(const std::string& typeName);
     bool IsNumericTypeName(const std::string &typeName);
     bool ArgTypeCompatible(const std::string& declaredType, const std::string& actualType);
     llvm::Value* Compile_CharToHeapString(llvm::Value* charVal);
@@ -271,6 +308,7 @@ private:
     std::optional<ArrayTypeInfo> ParseArrayTypeName(const std::string &typeName);
     llvm::Value* CreateFormatString(const std::string& fmt);
     llvm::Value* GetArrayElementPtr(llvm::AllocaInst* alloca, llvm::Type* elementType, int length, bool isDynamic, llvm::Value* indexVal, const std::string& name);
+    llvm::Value* GetStructFieldPtr(const std::string&, const std::string&, llvm::Type*&, llvm::Value* index = nullptr, llvm::Value** lenPtr = nullptr);
     llvm::Value* OwnedReturnArray(std::shared_ptr<Node> returnedNode, llvm::Value* val);
     static bool NodeContainsCall(const std::shared_ptr<Node>& node);
     std::string ResolveStaticTypeName(const std::shared_ptr<Node> &node);

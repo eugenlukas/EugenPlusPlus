@@ -38,6 +38,9 @@ BinOpNode::BinOpNode(std::shared_ptr<Node> leftNode, Token opToken, std::shared_
 	this->leftNode = leftNode;
 	this->opToken = opToken;
 	this->rightNode = rightNode;
+
+	posStart = leftNode->GetPosStart();
+	posEnd = rightNode->GetPosEnd();
 }
 
 std::string BinOpNode::Repr()
@@ -70,16 +73,35 @@ std::string VarAccessNode::Repr()
 	return "(" + varNameTok.Repr() + ")";
 }
 
-VarAssignNode::VarAssignNode(Token varNameTok, std::shared_ptr<Node> node, bool isDeclaration, std::optional<std::string> namespaceName, std::optional<std::string> strictVarDatatype)
+VarAssignNode::VarAssignNode(Token varNameTok, std::shared_ptr<Node> node, bool isDeclaration, bool isPublic, std::optional<std::string> namespaceName, std::optional<std::string> strictVarDatatype)
 {
 	this->varNameTok = varNameTok;
 	this->node = node;
 	this->strictVarDatatype = strictVarDatatype;
-	this->isDeclaration = isDeclaration;
 	this->namespaceName = namespaceName;
+	this->isDeclaration = isDeclaration;
+	this->isPublic = isPublic;
 
 	posStart = this->varNameTok.GetPosStart();
 	posEnd = this->varNameTok.GetPosEnd();
+
+	if (!isDeclaration) // early return to save from quite expensive dynamic_cast's, because 'isAllowedAtTopLevel' is irrelevant when not used for declaration
+	{
+		isAllowedAtTopLevel = false;
+		return;
+	}
+
+	auto allowedNode = [&]() -> bool
+	{
+		if (dynamic_cast<NumberNode*>(node.get())) return true;
+		if (dynamic_cast<StringNode*>(node.get())) return true;
+		if (dynamic_cast<StructDefNode*>(node.get())) return true;
+		if (dynamic_cast<ListNode*>(node.get())) return true;
+
+		return false;
+	};
+
+	isAllowedAtTopLevel = isDeclaration && allowedNode();
 }
 
 std::string VarAssignNode::Repr()
@@ -152,7 +174,7 @@ ForNode::ForNode(Token varNameTok, std::shared_ptr<Node> startValueNode, std::sh
 	this->shouldReturnNull = shouldReturnNull;
 
 	posStart = varNameTok.GetPosStart();
-	posEnd = varNameTok.GetPosEnd();
+	posEnd = bodyNode == nullptr ? varNameTok.GetPosEnd() : bodyNode->GetPosEnd();
 }
 
 std::string ForNode::Repr()
@@ -167,7 +189,7 @@ WhileNode::WhileNode(std::shared_ptr<Node> conditionNode, std::shared_ptr<Node> 
 	this->shouldReturnNull = shouldReturnNull;
 
 	posStart = conditionNode->GetPosStart();
-	posEnd = bodyNode->GetPosEnd();
+	posEnd = bodyNode == nullptr ? conditionNode->GetPosEnd() : bodyNode->GetPosEnd();
 }
 
 std::string WhileNode::Repr()
@@ -175,13 +197,15 @@ std::string WhileNode::Repr()
 	return "while node";
 }
 
-FuncDefNode::FuncDefNode(std::optional<Token> varNameTok, std::vector<ArgNameToken> argNameToks, std::optional<std::string> returnTypeName, std::shared_ptr<Node> bodyNode, bool shouldAutoReturn)
+FuncDefNode::FuncDefNode(std::optional<Token> varNameTok, std::vector<ArgNameToken> argNameToks, std::optional<std::string> returnTypeName, std::shared_ptr<Node> bodyNode, bool shouldAutoReturn, bool isPublic)
 {
 	this->varNameTok = varNameTok;
 	this->argNameToks = argNameToks;
 	this->returnTypeName = returnTypeName;
 	this->bodyNode = bodyNode;
 	this->shouldAutoReturn = shouldAutoReturn;
+	this->isPublic = isPublic;
+	this->isAllowedAtTopLevel = true;
 
 	if (varNameTok.has_value())
 		posStart = varNameTok.value().GetPosStart();
@@ -225,6 +249,7 @@ ListNode::ListNode(std::vector<std::shared_ptr<Node>> elementNodes, Position pos
 	this->elementNodes = elementNodes;
 	this->posStart = posStart;
 	this->posEnd = posEnd;
+	this->isAllowedAtTopLevel = true;
 }
 
 std::string ListNode::Repr()
@@ -282,6 +307,7 @@ ModuleNode::ModuleNode(Token filepathToken, std::string alias, Position posStart
 	this->alias = alias;
 	this->posStart = posStart;
 	this->posEnd = posEnd;
+	this->isAllowedAtTopLevel = true;
 }
 
 std::string ModuleNode::Repr()
@@ -295,6 +321,7 @@ LinkNode::LinkNode(Token filepathToken, std::string alias, Position posStart, Po
 	this->alias = alias;
 	this->posStart = posStart;
 	this->posEnd = posEnd;
+	this->isAllowedAtTopLevel = true;
 }
 
 std::string LinkNode::Repr()
@@ -302,13 +329,14 @@ std::string LinkNode::Repr()
 	return "link node";
 }
 
-ExternNode::ExternNode(std::string moduleAlias, std::string functionName, std::string signature, Position posStart, Position psoEnd)
+ExternNode::ExternNode(std::string moduleAlias, std::string functionName, std::string signature, Position posStart, Position posEnd)
 {
 	this->moduleAlias = moduleAlias;
 	this->functionName = functionName;
 	this->signature = signature;
 	this->posStart = posStart;
 	this->posEnd = posEnd;
+	this->isAllowedAtTopLevel = true;
 }
 
 std::string ExternNode::Repr()
@@ -316,10 +344,12 @@ std::string ExternNode::Repr()
 	return "extern node";
 }
 
-StructDefNode::StructDefNode(Token varNameTok, std::vector<StructAttributeToken> attributeToks)
+StructDefNode::StructDefNode(Token varNameTok, std::vector<StructAttributeToken> attributeToks, bool isPublic)
 {
 	this->varNameTok = varNameTok;
 	this->attributeToks = attributeToks;
+	this->isAllowedAtTopLevel = true;
+	this->isPublic = isPublic;
 }
 
 std::string StructDefNode::Repr()
