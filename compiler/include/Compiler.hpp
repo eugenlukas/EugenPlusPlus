@@ -11,7 +11,7 @@
 #include <fmt/color.h>
 
 #include "Nodes.hpp"
-#include "BuiltinFunctions.hpp"
+#include "BuiltinRuntimeFunctions.hpp"
 #include "AbiClassifier.hpp"
 
 #include <llvm/IR/IRBuilder.h>
@@ -77,30 +77,18 @@ struct FunctionInfo
     bool isPublic = false;
 };
 
-// Bundles everything the compiler needs to know about struct definitions
-struct StructRegistry
+struct StructInfo
 {
-    // struct name - llvm named struct type
-    std::unordered_map<std::string, llvm::StructType*> types;
-    // structs declared with '::' ('Name :: struct'); only relevant for the registry of a module
-    std::unordered_set<std::string> publicTypes;
-    // struct name - ordered attribute list
-    std::unordered_map<std::string, std::vector<StructAttributeToken>> fields;
-    // Variable name - struct name
-    std::unordered_map<std::string, std::string> varToType;
+    llvm::StructType* type = nullptr;
+    std::vector<StructAttributeToken> fields;
+    bool isPublic = false;
 
-    bool HasType(const std::string& name) const { return types.count(name) > 0; }
-    bool IsStructVar(const std::string& varName) const { return varToType.count(varName) > 0; }
     static bool IsListType(const std::string& t) { return t.size() > 5 && t.compare(t.size() - 5, 5, "[dyn]") == 0; }
 
-    // true if any field is a '[dyn]' list: such a struct owns heap buffers
-    bool HasListFields(const std::string& typeName) const
+    // true if any of the fields is a "[dyn]" list
+    bool HasListFields() const
     {
-        auto it = fields.find(typeName);
-        if (it == fields.end())
-            return false;
-
-        for (const auto& f : it->second)
+        for (const auto& f : fields)
             if (IsListType(f.attributeType))
                 return true;
 
@@ -108,16 +96,45 @@ struct StructRegistry
     }
 
     // LLVM index of the hidden length slot of list field 'fieldIdx' (-1 if that field is not a list)
-    int ListLenIndex(const std::string& typeName, int fieldIdx) const
+    int ListLenIndex(int fieldIdx) const
     {
-    	const auto& fs = fields.at(typeName);
-    	if (!IsListType(fs[fieldIdx].attributeType))
-    		return -1;
-    	int before = 0;
-    	for (int i = 0; i < fieldIdx; ++i)
-    		if (IsListType(fs[i].attributeType))
-    			++before;
-    	return (int)fs.size() + before;
+        if (!IsListType(fields[fieldIdx].attributeType))
+            return -1;
+
+        int before = 0;
+        for (int i = 0; i < fieldIdx; ++i)
+            if (IsListType(fields[i].attributeType))
+                ++before;
+
+        return (int)fields.size() + before;
+    }
+};
+
+// The structs of one module + which of its variables are struct instances
+struct StructRegistry
+{
+    // name - definition
+    std::unordered_map<std::string, StructInfo> structDefinitions;
+    // variable name - struct name ('Name' or 'Alias::Name')
+    std::unordered_map<std::string, std::string> varToType;
+
+    bool IsStructVar(const std::string& varName) const { return varToType.count(varName) > 0; }
+
+    // lookup
+    const StructInfo* FindDefinition(const std::string& name) const
+    {
+        auto it = structDefinitions.find(name);
+        return it == structDefinitions.end() ? nullptr : &it->second;
+    }
+
+    // reverse lookup, "" if 'type' is not one of these structs
+    std::string NameOf(const llvm::Type* type) const
+    {
+        for (const auto& [name, info] : structDefinitions)
+            if (info.type == type)
+                return name;
+
+        return "";
     }
 };
 
@@ -141,29 +158,63 @@ struct LinkedLibrary
     std::unordered_map<std::string, ExternFunctionInfo> functions;
 };
 
-// # module'd file, keyed by its alias
+// # module'd file, keyed by its alias; everything one source file defines
 struct ProgramModule
 {
-    std::unordered_map<std::string, FunctionInfo> functions; // public functions
-    std::unordered_map<std::string, VarInfo> variables; // public top-level/global variables
-    StructRegistry structs; // public ones are also registered in the importer as 'alias::Name'
-};
+    std::unordered_map<std::string, FunctionInfo> functions; // functions
+    std::unordered_map<std::string, VarInfo> variables; // top-level/global variables
+    // alias - lib
+    std::unordered_map<std::string, LinkedLibrary> libraries; // '#link "file" as alias', the functions declared with '#extern'
+    // alias - module
+    std::unordered_map<std::string, ProgramModule*> imports; // '#module "file" as alias'
+    StructRegistry structs;
 
-struct RuntimeFunctions
-{
-    llvm::Function* exit = nullptr;
-    llvm::Function* concat = nullptr;
-    llvm::Function* malloc = nullptr;
-    llvm::Function* intToStr = nullptr;
-    llvm::Function* free = nullptr;
-    llvm::Function* printf = nullptr;
-    llvm::Function* inputStr = nullptr;
-    llvm::Function* inputNum = nullptr;
-    llvm::Function* strlen = nullptr;
-    llvm::Function* system = nullptr;
-    llvm::Function* random = nullptr;
-    llvm::Function* randomize = nullptr;
-    llvm::Function* time = nullptr;
+    ProgramModule* FindImport(const std::string& alias) const
+    {
+        auto it = imports.find(alias);
+        return it == imports.end() ? nullptr : it->second;
+    }
+
+    // The module part of a qualified name. Only a single alias for now (language can't select deeper than 'alias::Name' yet)
+    ProgramModule* ResolveModulePath(const std::string& path) const { return FindImport(path); }
+
+    struct StructLookup
+    {
+        const StructInfo* info = nullptr;
+        bool isPrivate = false; // found, but declared without '::' in the module it belongs to
+    };
+
+    // 'Name' is looked up here, 'alias::Name' in the imported module (info stays null if that struct is private)
+    StructLookup FindStruct(const std::string& typeName) const
+    {
+        const size_t sep = typeName.rfind("::");
+        if (sep == std::string::npos)
+            return { structs.FindDefinition(typeName), false };
+
+        const ProgramModule* owner = ResolveModulePath(typeName.substr(0, sep));
+        const StructInfo* info = owner ? owner->structs.FindDefinition(typeName.substr(sep + 2)) : nullptr;
+        if (info && !info->isPublic)
+            return { nullptr, true };
+
+        return { info, false };
+    }
+
+    // reverse lookup of a struct type: 'Name', or 'alias::Name' for a public struct of an imported module. "" if there is none
+    std::string FindStructName(const llvm::Type* type) const
+    {
+        std::string name = structs.NameOf(type);
+        if (!name.empty())
+            return name;
+
+        for (const auto& [alias, imported] : imports) // direct imports only, deeper paths come with chained selection
+        {
+            for (const auto& [structName, info] : imported->structs.structDefinitions)
+                if (info.isPublic && info.type == type)
+                    return alias + "::" + structName;
+        }
+
+        return "";
+    }
 };
 
 // "<typeName>::<methodName>"
@@ -180,17 +231,64 @@ class Compiler
 {
 using MethodFunc = std::function<llvm::Value*(Compiler&, MemberCallContext&)>;
 using CompileTimeFunc = std::function<llvm::Value*(Compiler&, CallNode*)>;
+
+    // filled once by RegisterBuiltins(), looked up while compiling
+    struct Builtins
+    {
+        std::map<std::string, std::unique_ptr<BuiltinFunction>> functions; // (BuiltinFunctions.hpp), compiled arguments in, IR out
+        std::unordered_map<std::string, CompileTimeFunc> compileTime; // like type_of
+        std::unordered_map<std::string, MethodFunc> memberMethods; // like string::length()
+        std::unordered_map<std::string, llvm::Constant*> constants; // true, false, null, ...
+
+        void AddMemberMethod(const std::string& typeName, const std::string methodName, MethodFunc func) { memberMethods[typeName + "::" + methodName] = std::move(func); }
+        void AddCompileTime(const std::string& name, int arity, CompileTimeFunc func)
+        {
+            // arity < 0 means variadic
+            // this keeps the check out of every individual builtin
+            compileTime[name] = [name, arity, func](Compiler& c, CallNode* node) -> llvm::Value*
+            {
+                if (arity >= 0 && (int)node->GetArgNodes().size() != arity)
+                {
+                    std::cerr << name << " expects exactly " << arity << " argument(s). Got " << node->GetArgNodes().size() << "\n";
+                    return nullptr;
+                }
+
+                return func(c, node);
+            };
+        }
+
+        BuiltinFunction* FindFunction(const std::string& name) const
+        {
+            auto it = functions.find(name);
+            return it == functions.end() ? nullptr : it->second.get();
+        }
+        const CompileTimeFunc* FindCompileTimeFunc(const std::string& name) const
+        {
+            auto it = compileTime.find(name);
+            return it == compileTime.end() ? nullptr : &it->second;
+        }
+        const MethodFunc* FindMemberMethod(const std::string& typeAndMethod) const
+        {
+            auto it = memberMethods.find(typeAndMethod);
+            return it == memberMethods.end() ? nullptr : &it->second;
+        }
+        llvm::Constant* FindConstant(const std::string& name) const
+        {
+            auto it = constants.find(name);
+            return it == constants.end() ? nullptr : it->second;
+        }
+    };
+
 public:
     Compiler(bool bareMetal = false) : builder(context), m_bareMetal(bareMetal), m_abi(context, builder, *(module = std::make_unique<llvm::Module>("main_module", context)))
     {
+        m_modules.push_back(std::make_unique<ProgramModule>()); // main file
+        m_module = m_modules.front().get();
+
         InitializeTargetInfo();
 
         DeclareRuntimeFunctions();
-
-        RegisterBuiltinMethods();
-        RegisterBuiltinMemberMethods();
-        RegisterCompileTimeBuiltins();
-        RegisterConstants();
+        RegisterBuiltins();
     }
 
     void SetMainFilepath(const std::string& path) { m_mainFilepath = path; }
@@ -211,22 +309,18 @@ private:
     std::optional<size_t> m_functionScopeBase; // only set while compiling a function body
     std::vector<std::unordered_map<std::string, VarInfo>> m_scopes;
     std::unordered_set<llvm::Value*> m_heapValues;
-    std::map<std::string, FunctionInfo> m_functions;
     std::vector<LoopContext> m_loopStack;
-    std::map<std::string, std::unique_ptr<BuiltinFunction>> m_builtins;
-    std::unordered_map<std::string, CompileTimeFunc> m_compileTimeBuiltins;
-    std::unordered_map<std::string, llvm::Constant*> m_constants;
     std::unordered_map<std::string, ArrayInfo> m_arrays;
     std::vector<PendingWriteBack> m_pendingWriteBacks;
     llvm::Value* m_currentReturnLenOutSlot = nullptr;
-    StructRegistry m_structs;
     llvm::Value* m_currentStructRetPtr = nullptr; // non-null while compiling a struct-returning function's body
-    std::unordered_map<std::string, MethodFunc> m_memberMethods;
 
-    std::unordered_map<std::string, LinkedLibrary> m_linkedLibs; // keyed by # link alias
-    std::unordered_map<std::string, ProgramModule> m_modules; // keyed by # module alias
+    // Every file of the program (m_modules[0] is the main file), functions, variables, structs, #link's and imports of a file
+    std::vector<std::unique_ptr<ProgramModule>> m_modules;
+    ProgramModule* m_module = nullptr; // the one module being compiled right now
 
-    RuntimeFunctions m_runtime;
+    RuntimeFunctions m_runtime; // see BuiltinFunctions.hpp
+    Builtins m_builtins;
 
     bool m_bareMetal = false;
     bool m_hadError = false;
@@ -264,8 +358,6 @@ private:
 
     VarInfo* FindVariable(const std::string& name);
     void SetVariable(const std::string& name, VarInfo info);
-    void RegisterMemberMethod(const std::string& typeName, const std::string& methodName, MethodFunc func);
-    void RegisterCompileTimeBuiltin(const std::string& name, int arity, CompileTimeFunc func);
 
     void FlushPendingWriteBacks();
     void EmitReturnLenWriteBack(std::shared_ptr<Node> returnedNode);
@@ -287,31 +379,38 @@ private:
     llvm::Function* DeclareExternalFunction(const std::string& symbolName, llvm::Type* returnType, std::vector<llvm::Type*> paramTypes, bool isVarArg = false);
     void DeclareRuntimeFunctions();
 
-    void RegisterBuiltinMethods();
-    void RegisterBuiltinMemberMethods();
-    void RegisterCompileTimeBuiltins();
-    void RegisterConstants();
+    // ### Helpers ###
+    // # Builtins
+    void RegisterBuiltins(); // constants, compile-time functions, member methods and functions
 
-    // Helpers
-    llvm::AllocaInst* CreateEntryBlockAlloca(const std::string& name, llvm::Type* type);
-    llvm::Value* IntToString(llvm::Value* val);
+    // # Modules & Structs
+    const StructInfo* FindStruct(const std::string& typeName); // 'Name' or 'alias::Name', reports a private struct
+
+    // # Type Names and LLVM Types
     llvm::Type* StringToLLVMType(const std::string& typeName);
     llvm::Type* TryStringToLLVMType(const std::string &typeName);
     std::string LLVMTypeToString(llvm::Type *type);
-    bool ReportPrivateModuleStruct(const std::string& typeName);
-    bool IsNumericTypeName(const std::string &typeName);
+    std::optional<ArrayTypeInfo> ParseArrayTypeName(const std::string& typeName);
+    bool IsNumericTypeName(const std::string& typeName);
     bool ArgTypeCompatible(const std::string& declaredType, const std::string& actualType);
+
+    // # IR Snippets
+    llvm::AllocaInst* CreateEntryBlockAlloca(const std::string& name, llvm::Type* type);
+    llvm::Value* IntToString(llvm::Value* val);
     llvm::Value* Compile_CharToHeapString(llvm::Value* charVal);
-    llvm::Value* Compile_CharArrayFromString(VarAssignNode* node, const std::string& name, ArrayTypeInfo& info);
-    bool Compile_CallArguments(llvm::Function* func, const FunctionInfo& funcInfo, const std::string& displayName, CallNode* node, std::vector<llvm::Value*>& args);
-    std::string GetExprLangType(const std::shared_ptr<Node>& node);
-    std::optional<ArrayTypeInfo> ParseArrayTypeName(const std::string &typeName);
     llvm::Value* CreateFormatString(const std::string& fmt);
     llvm::Value* GetArrayElementPtr(llvm::AllocaInst* alloca, llvm::Type* elementType, int length, bool isDynamic, llvm::Value* indexVal, const std::string& name);
+
+    // # Static Analysis
+    std::string GetExprLangType(const std::shared_ptr<Node>& node);
+    std::string ResolveStaticTypeName(const std::shared_ptr<Node> &node);
+    static bool NodeContainsCall(const std::shared_ptr<Node>& node);
+
+    // # Arrays, Structs, Calls
+    llvm::Value* Compile_CharArrayFromString(VarAssignNode* node, const std::string& name, ArrayTypeInfo& info);
+    bool Compile_CallArguments(llvm::Function* func, const FunctionInfo& funcInfo, const std::string& displayName, CallNode* node, std::vector<llvm::Value*>& args, const std::string& moduleAlias = "");
     llvm::Value* GetStructFieldPtr(const std::string&, const std::string&, llvm::Type*&, llvm::Value* index = nullptr, llvm::Value** lenPtr = nullptr);
     llvm::Value* OwnedReturnArray(std::shared_ptr<Node> returnedNode, llvm::Value* val);
-    static bool NodeContainsCall(const std::shared_ptr<Node>& node);
-    std::string ResolveStaticTypeName(const std::shared_ptr<Node> &node);
 
     void InitializeTargetInfo();
     std::string DetectLinker();

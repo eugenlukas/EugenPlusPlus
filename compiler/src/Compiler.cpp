@@ -8,10 +8,6 @@
 
 bool Compiler::GenerateIR(std::shared_ptr<Node> rootNode, bool dumpIR)
 {
-    // scope 0 holds top-level (global) vars
-    if (m_scopes.empty())
-        PushScope();
-
     // Compile root node
     CompileNode(rootNode);
 
@@ -111,19 +107,26 @@ void Compiler::LinkObjectFile(const std::string &filepath, const std::string& fi
         "-L\"" + libPath + "\" " +
         "-lruntime ";
     
-    // append each natively linked library
-    for (auto& linkedLib : m_linkedLibs)
+    // append each natively linked library (main file + every module)
+    std::unordered_set<std::string> linkedPaths;
+    for (const auto& programModule : m_modules)
     {
-        std::filesystem::path lp(linkedLib.second.path);
-        std::string libDir = lp.parent_path().string();
- 
-        cmd += "\"" + linkedLib.second.path + "\" ";
+        for (auto& linkedLib : programModule->libraries)
+        {
+            if (!linkedPaths.insert(linkedLib.second.path).second)
+                continue;
+
+            std::filesystem::path lp(linkedLib.second.path);
+            std::string libDir = lp.parent_path().string();
+        
+            cmd += "\"" + linkedLib.second.path + "\" ";
 #ifndef _WIN32
-        // On Linux/macOS encode the library's directory into the binary's
-        // rpath so dlopen/the dynamic linker finds it automatically.
-        cmd += "-Wl,-rpath,\"" + libDir + "\" ";
+            // On Linux/macOS encode the library's directory into the binary's
+            // rpath so dlopen/the dynamic linker finds it automatically.
+            cmd += "-Wl,-rpath,\"" + libDir + "\" ";
 #endif
 
+        }
     }
 
     cmd += "-o \"" + exeName + "\"";
@@ -415,7 +418,7 @@ llvm::Value *Compiler::Compile_IndexGetNode(IndexGetNode *node)
     if (va->GetIsNamespaced())
     {
         const std::string structVar = va->GetNamespaceName().value();
-        if (!m_structs.IsStructVar(structVar))
+        if (!m_module->structs.IsStructVar(structVar))
         {
             Error("Chained/nested indexing is not yet supported\n");
             return nullptr;
@@ -463,7 +466,7 @@ llvm::Value *Compiler::Compile_IndexGetNode(IndexGetNode *node)
     }
 
     // string character access
-    if (var->Type() == builder.getInt8Ty()->getPointerTo() && !m_structs.IsStructVar(name))
+    if (var->Type() == builder.getInt8Ty()->getPointerTo() && !m_module->structs.IsStructVar(name))
     {
         llvm::Value* strVal = builder.CreateLoad(builder.getInt8Ty()->getPointerTo(), var->Ptr(), name);
 
@@ -494,7 +497,7 @@ llvm::Value *Compiler::Compile_IndexAssignNode(IndexAssignNode *node)
     if (va->GetIsNamespaced())
     {
         const std::string structVar = va->GetNamespaceName().value();
-        if (!m_structs.IsStructVar(structVar))
+        if (!m_module->structs.IsStructVar(structVar))
         {
             Error("Chained/nested index assignment is not yet supported\n");
             return nullptr;
@@ -537,7 +540,7 @@ llvm::Value *Compiler::Compile_IndexAssignNode(IndexAssignNode *node)
     auto arrIt = m_arrays.find(name);
     if (!var || arrIt == m_arrays.end())
     {
-        if (var && var->Type() == builder.getInt8Ty()->getPointerTo() && !m_structs.IsStructVar(name))
+        if (var && var->Type() == builder.getInt8Ty()->getPointerTo() && !m_module->structs.IsStructVar(name))
             Error("Index assignment error: '{}' is a string, individual characters can't be assigned\n", name);
         else
             Error("Index assignment error: '{}' is not a known array variable\n", name);
@@ -840,9 +843,8 @@ llvm::Value *Compiler::Compile_VarAccessNode(VarAccessNode *node)
     // compiler-builtin constants (true/false/null/math_pi/...) take priority over user variables, and are resolved before namespaced/user lookups.
     if (!node->GetIsNamespaced())
     {
-        auto constIt = m_constants.find(name);
-        if (constIt != m_constants.end())
-            return constIt->second;
+        if (llvm::Constant* constant = m_builtins.FindConstant(name))
+            return constant;
     }
 
     // namespaced access (module::variable)
@@ -851,10 +853,10 @@ llvm::Value *Compiler::Compile_VarAccessNode(VarAccessNode *node)
         const std::string namespaceName = node->GetNamespaceName().value();
 
         // struct fields access
-        auto structIt = m_structs.varToType.find(namespaceName);
-        if (structIt != m_structs.varToType.end())
+        auto structIt = m_module->structs.varToType.find(namespaceName);
+        if (structIt != m_module->structs.varToType.end())
         {
-            if (m_structs.IsStructVar(namespaceName))
+            if (m_module->structs.IsStructVar(namespaceName))
             {
                 llvm::Type* fieldTy = nullptr;
                 llvm::Value* fieldPtr = GetStructFieldPtr(namespaceName, name, fieldTy);
@@ -866,18 +868,21 @@ llvm::Value *Compiler::Compile_VarAccessNode(VarAccessNode *node)
         }
 
         // module-variable access
-        auto modIt = m_modules.find(namespaceName);
-        if (modIt == m_modules.end())
+        auto* importedModule = m_module->FindImport(namespaceName);
+        if (!importedModule)
         {
             Error("Module-variable access error: Module '{}' not found\n", namespaceName);
             return nullptr;
         }
 
-        auto varIt = modIt->second.variables.find(name);
-        if (varIt == modIt->second.variables.end())
+        auto varIt = importedModule->variables.find(name);
+        if (varIt == importedModule->variables.end())
         {
-            if (ReportPrivateModuleStruct(namespaceName + "::" + name))
-                return nullptr;
+            // a struct is no value, but using a private one should say so
+            if (m_module->FindStruct(namespaceName + "::" + name).isPrivate)
+                FindStruct(namespaceName + "::" + name);
+            else
+                Error("Module-variable access error: '{}' not found in module '{}'\n", name, namespaceName);
 
             Error("Module-variable access error: '{}' not found in module '{}'\n", name, namespaceName);
             return nullptr;
@@ -905,10 +910,9 @@ llvm::Value *Compiler::Compile_VarAccessNode(VarAccessNode *node)
     llvm::Value* val = builder.CreateLoad(var->Type(), var->Ptr(), name);
 
     // When used as a plain value e.g. passed on to an extern that expects the struct by value, dereference the pointer to get the struct itself
-    if (val->getType()->isPointerTy() && m_structs.IsStructVar(name))
+    if (val->getType()->isPointerTy() && m_module->structs.IsStructVar(name))
     {
-        const std::string& structTypeName = m_structs.varToType.at(name);
-        llvm::StructType* structTy = m_structs.types.at(structTypeName);
+        llvm::StructType* structTy = FindStruct(m_module->structs.varToType.at(name))->type;
         val = builder.CreateLoad(structTy, val, name + ".val");
     }
 
@@ -920,7 +924,7 @@ llvm::Value *Compiler::Compile_VarAssignNode(VarAssignNode *node)
     std::string name = std::get<std::string>(node->GetVarNameToken().GetValue());
 
     // check if a variable is Declared inside a function as public
-    if (node->GetIsDeclaration() && node->GetIsPublic() && m_functionScopeBase.has_value() && m_functionScopeBase.value() > 0)
+    if (node->GetIsDeclaration() && node->GetIsPublic() && m_functionScopeBase.has_value())
     {
         Error("VarAssign error: '{}', can't declare a variable as public while inside a function body\nDeclare a private variable just with a single ':' and the the type\n", name);
         return nullptr;
@@ -933,26 +937,26 @@ llvm::Value *Compiler::Compile_VarAssignNode(VarAssignNode *node)
         return nullptr;
     }
 
-    // struct field assignment (e.g. red::r = 255)
+    // struct field assignment (e.g. struct::structVar = 255)
     if (node->GetIsNamespaced())
     {
         const std::string ownerName = node->GetNamespaceName().value();
 
-        if (!m_structs.IsStructVar(ownerName))
+        if (!m_module->structs.IsStructVar(ownerName))
         {
             Error("VarAssign error: '{}' is not a struct variable\n", ownerName);
             return nullptr;
         }
 
-        const std::string& structTypeName = m_structs.varToType.at(ownerName);
-        auto fieldsIt = m_structs.fields.find(structTypeName);
-        if (fieldsIt == m_structs.fields.end())
+        const std::string& structTypeName = m_module->structs.varToType.at(ownerName);
+        const StructInfo* structInfo = FindStruct(structTypeName);
+        if (!structInfo)
         {
             Error("VarAssign error: no fields for struct '{}'\n", structTypeName);
             return nullptr;
         }
 
-        const auto& fields = fieldsIt->second;
+        const auto& fields = structInfo->fields;
         int fieldIdx = -1;
         for (int i = 0; i < (int)fields.size(); ++i)
         {
@@ -969,7 +973,7 @@ llvm::Value *Compiler::Compile_VarAssignNode(VarAssignNode *node)
             return nullptr;
         }
 
-        if (m_structs.ListLenIndex(structTypeName, fieldIdx) >= 0)
+        if (structInfo->ListLenIndex(fieldIdx) >= 0)
         {
             Error("VarAssign error: '{}::{}' is a list; change it with append/pop/extend or by index\n", ownerName, name);
             return nullptr;
@@ -986,7 +990,7 @@ llvm::Value *Compiler::Compile_VarAssignNode(VarAssignNode *node)
             return nullptr;
         }
 
-        llvm::StructType* structTy = m_structs.types.at(structTypeName);
+        llvm::StructType* structTy = structInfo->type;
         llvm::Value* fieldPtr;
 
         if (ownerVar->alloca->getAllocatedType()->isStructTy())
@@ -1048,8 +1052,8 @@ llvm::Value *Compiler::Compile_VarAssignNode(VarAssignNode *node)
             if (auto* calleeVa = dynamic_cast<VarAccessNode*>(callNode->GetNodeToCall().get()); calleeVa && !calleeVa->GetIsNamespaced())
             {
                 std::string calleeName = std::get<std::string>(calleeVa->GetVarNameToken().GetValue());
-                auto funcIt = m_functions.find(calleeName);
-                if (funcIt != m_functions.end() && funcIt->second.returnArrayInfo.has_value())
+                auto funcIt = m_module->functions.find(calleeName);
+                if (funcIt != m_module->functions.end() && funcIt->second.returnArrayInfo.has_value())
                 {
                     const ArrayTypeInfo& retArrInfo = *funcIt->second.returnArrayInfo;
                     llvm::AllocaInst* lengthAlloca = CreateEntryBlockAlloca(name + "Len", builder.getInt32Ty());
@@ -1088,7 +1092,7 @@ llvm::Value *Compiler::Compile_VarAssignNode(VarAssignNode *node)
         if (varNode->GetIsNamespaced())
             typeName = varNode->GetNamespaceName().value() + "::" + typeName;
 
-        if (m_structs.HasType(typeName))
+        if (const StructInfo* structInfo = m_module->FindStruct(typeName).info)
         {
             VarInfo* existing = FindVariable(name);
             if (!node->GetIsDeclaration() && !existing)
@@ -1097,7 +1101,7 @@ llvm::Value *Compiler::Compile_VarAssignNode(VarAssignNode *node)
                 return nullptr;
             }
         
-            llvm::StructType* structTy = m_structs.types.at(typeName);
+            llvm::StructType* structTy = structInfo->type;
             llvm::AllocaInst* alloca;
         
             if (existing)
@@ -1119,7 +1123,7 @@ llvm::Value *Compiler::Compile_VarAssignNode(VarAssignNode *node)
             }
         
             builder.CreateStore(llvm::ConstantAggregateZero::get(structTy), alloca);
-            m_structs.varToType[name] = typeName;
+            m_module->structs.varToType[name] = typeName;
         
             return alloca;
         }
@@ -1144,9 +1148,6 @@ llvm::Value *Compiler::Compile_VarAssignNode(VarAssignNode *node)
 
         if (!declaredTy)
         {
-            if (ReportPrivateModuleStruct(declaredTypeName))
-                return nullptr;
-
             Error("VarAssign error: unknown type '{}' for variable '{}'\n", declaredTypeName, name);
             return nullptr;
         }
@@ -1191,19 +1192,16 @@ llvm::Value *Compiler::Compile_VarAssignNode(VarAssignNode *node)
     // if RHS is a call to an extern that returns a struct, record the mapping
     if (value->getType()->isStructTy())
     {
-        for (auto& [typeName, structTy] : m_structs.types)
+        const std::string typeName = m_module->FindStructName(value->getType());
+        if (!typeName.empty())
         {
-            if (structTy == value->getType())
+            if (FindStruct(typeName)->HasListFields())
             {
-                if (m_structs.HasListFields(typeName))
-                {
-                    Error("VarAssign error: can't copy into '{}': struct '{}' owns lists\n", name, typeName);
-                    return nullptr;
-                }
-
-                m_structs.varToType[name] = typeName;
-                break;
+                Error("VarAssign error: can't copy into '{}': struct '{}' owns lists\n", name, typeName);
+                return nullptr;
             }
+
+            m_module->structs.varToType[name] = typeName;
         }
     }
     
@@ -1607,24 +1605,21 @@ llvm::Value *Compiler::Compile_FuncDefNode(FuncDefNode *node)
         returnArrayInfo = arrInfo;
         returnType = llvm::PointerType::get(arrInfo->elementType, 0);
     }
-    else if (m_structs.HasType(retTypeName))
+    else if (const StructInfo* retStruct = FindStruct(retTypeName))
     {
-        if (m_structs.HasListFields(retTypeName))
+        if (retStruct->HasListFields())
         {
             Error("func '{}': a struct with list fields can't be returned by value\n", name);
             return nullptr;
         }
 
-        returnType = m_structs.types.at(retTypeName);
+        returnType = retStruct->type;
     }
     else
     {
         returnType = TryStringToLLVMType(retTypeName);
         if (!returnType)
         {
-            if (ReportPrivateModuleStruct(retTypeName))
-                return nullptr;
-
             Error("func '{}': unknown return type '{}'\n", name, retTypeName);
             return nullptr;
         }
@@ -1655,10 +1650,11 @@ llvm::Value *Compiler::Compile_FuncDefNode(FuncDefNode *node)
     for (auto& argTok : node->ArgNameToks())
     {
         auto arrInfo = ParseArrayTypeName(argTok.typeName);
-        const bool isStructParam = !arrInfo && m_structs.HasType(argTok.typeName);
+        const StructInfo* paramStruct = arrInfo ? nullptr : FindStruct(argTok.typeName);
+        const bool isStructParam = paramStruct != nullptr;
         llvm::Type* valueTy = (!arrInfo && !isStructParam) ? TryStringToLLVMType(argTok.typeName) : nullptr;
 
-        if (isStructParam && !argTok.byReference && m_structs.HasListFields(argTok.typeName))
+        if (isStructParam && !argTok.byReference && paramStruct->HasListFields())
         {
             Error("func '{}': struct '{}' owns lists and can't be copied by value; declare the parameter as 'ref'\n", name, argTok.typeName);
             return nullptr;
@@ -1704,7 +1700,7 @@ llvm::Value *Compiler::Compile_FuncDefNode(FuncDefNode *node)
         structParamTypes.push_back(isStructParam ? argTok.typeName : "");
 
         if (isStructParam)
-            argTypes.push_back(llvm::PointerType::get(m_structs.types.at(argTok.typeName), 0));
+            argTypes.push_back(llvm::PointerType::get(paramStruct->type, 0));
         else
         {
             if (!valueTy)
@@ -1807,7 +1803,7 @@ llvm::Value *Compiler::Compile_FuncDefNode(FuncDefNode *node)
         paramTypeNames.push_back(argTok.typeName);
         paramByRef.push_back(argTok.byReference);
     }
-    m_functions[name] = { func, std::move(defaults), std::move(paramTypeNames), std::move(paramByRef), returnArrayInfo, isPublic };
+    m_module->functions[name] = { func, std::move(defaults), std::move(paramTypeNames), std::move(paramByRef), returnArrayInfo, isPublic };
 
     // Extern-only cdecls are LLVM declarations. Do not create an entry block
     if (generateNoBody)
@@ -1909,7 +1905,7 @@ llvm::Value *Compiler::Compile_FuncDefNode(FuncDefNode *node)
         }
 
         if (!structParamTypes[i].empty())
-            m_structs.varToType[paramName] = structParamTypes[i];
+            m_module->structs.varToType[paramName] = structParamTypes[i];
     }
 
     if (returnsDynArray)
@@ -2010,15 +2006,15 @@ llvm::Value *Compiler::Compile_CallNode(CallNode *node)
         const std::string namespaceName = varAccess->GetNamespaceName().value();
 
         // call function from extern .dll or .so file
-        auto externModIt = m_linkedLibs.find(namespaceName);
-        if (externModIt != m_linkedLibs.end())
+        auto externModIt = m_module->libraries.find(namespaceName);
+        if (externModIt != m_module->libraries.end())
         {
             auto externFuncIt = externModIt->second.functions.find(name);
             if (externFuncIt != externModIt->second.functions.end())
             {
                 llvm::Function* externFunc = externFuncIt->second.function;
                 llvm::FunctionType* externFunctTy = externFunc->getFunctionType();
-                const AbiClassifier::FunctionAbi& abi = m_linkedLibs[namespaceName].functions[name].abi;
+                const AbiClassifier::FunctionAbi& abi = m_module->libraries[namespaceName].functions[name].abi;
                 bool sysV = !llvm::Triple(module->getTargetTriple()).isOSWindows();
 
                 std::vector<llvm::Value*> args;
@@ -2028,8 +2024,8 @@ llvm::Value *Compiler::Compile_CallNode(CallNode *node)
 
                 if (abi.returnAbi.has_value() && abi.returnAbi->kind == AbiClassifier::PassKind::Indirect)
                 {
-                    const std::string& retTypeName = m_linkedLibs[namespaceName].functions[name].returnTypeName;
-                    structReturnStructType = m_structs.types.at(retTypeName);
+                    const std::string& retTypeName = m_module->libraries[namespaceName].functions[name].returnTypeName;
+                    structReturnStructType = FindStruct(retTypeName)->type;
                     structReturnAlloca = CreateEntryBlockAlloca("externSret", structReturnStructType);
                     args.push_back(structReturnAlloca);
                 }
@@ -2085,8 +2081,8 @@ llvm::Value *Compiler::Compile_CallNode(CallNode *node)
 
                 if (abi.returnAbi.has_value() && abi.returnAbi->kind == AbiClassifier::PassKind::Direct)
                 {
-                    const std::string& retTypeName = m_linkedLibs[namespaceName].functions[name].returnTypeName;
-                    llvm::StructType* retStructTy = m_structs.types.at(retTypeName);
+                    const std::string& retTypeName = m_module->libraries[namespaceName].functions[name].returnTypeName;
+                    llvm::StructType* retStructTy = FindStruct(retTypeName)->type;
                     return m_abi.Decoerce(call, retStructTy);
                 }
 
@@ -2095,8 +2091,8 @@ llvm::Value *Compiler::Compile_CallNode(CallNode *node)
         }
 
         // call function in separate module
-        auto modIt = m_modules.find(namespaceName);
-        if (modIt == m_modules.end())
+        auto* importedModule = m_module->FindImport(namespaceName);
+        if (!importedModule)
         {
             if (FindVariable(namespaceName) || namespaceName.find("::") != std::string::npos)
                 return Compile_MemberCall(namespaceName, name, node);
@@ -2105,8 +2101,8 @@ llvm::Value *Compiler::Compile_CallNode(CallNode *node)
             return nullptr;
         }
 
-        auto funcIt = modIt->second.functions.find(name);
-        if (funcIt == modIt->second.functions.end())
+        auto funcIt = importedModule->functions.find(name);
+        if (funcIt == importedModule->functions.end())
         {
             Error("Function calling in separate module error: Function '{}' not found in module '{}'\n", name, namespaceName);
             return nullptr;
@@ -2134,7 +2130,7 @@ llvm::Value *Compiler::Compile_CallNode(CallNode *node)
             args.push_back(structRetAlloca);
         }
 
-        if (!Compile_CallArguments(func, funcInfo, namespaceName + "::" + name, node, args))
+        if (!Compile_CallArguments(func, funcInfo, namespaceName + "::" + name, node, args, namespaceName))
             return nullptr;
 
         llvm::CallInst* call = builder.CreateCall(func, args);
@@ -2147,38 +2143,35 @@ llvm::Value *Compiler::Compile_CallNode(CallNode *node)
     }
 
     // Builtin compiletime functions
-    auto compileTimeIt = m_compileTimeBuiltins.find(name);
-    if (compileTimeIt != m_compileTimeBuiltins.end())
-        return compileTimeIt->second(*this, node);
+    if (const CompileTimeFunc* compileTime = m_builtins.FindCompileTimeFunc(name))
+        return (*compileTime)(*this, node);
 
     // Builtin functions
-    if (m_builtins.find(name) != m_builtins.end())
+    if (BuiltinFunction* builtin = m_builtins.FindFunction(name))
     {
-        if ((name == "print" || name == "println") && node->GetArgNodes().size() == 1 && GetExprLangType(node->GetArgNodes()[0]) == "char")
+        std::vector<llvm::Value*> args;
+        std::vector<std::string> langTypes;
+        for (auto& argNode : node->GetArgNodes())
         {
-            llvm::Value* charVal = CompileNode(node->GetArgNodes()[0]);
-            if (!charVal)
+            llvm::Value* arg = CompileNode(argNode);
+            if (!arg)
                 return nullptr;
 
-            llvm::Value* promoted = builder.CreateZExt(charVal, builder.getInt32Ty(), "charPromote");
-            llvm::Value* fmt = builder.CreateGlobalStringPtr(name == "println" ? "%c\n" : "%c", "fmt");
-            return builder.CreateCall(m_runtime.printf, { fmt, promoted });
+            args.push_back(arg);
+            langTypes.push_back(GetExprLangType(argNode));
         }
 
-        std::vector<llvm::Value*> args;
-        for (auto& argNode : node->GetArgNodes())
-            args.push_back(CompileNode(argNode));
-        return m_builtins[name]->Codegen(builder, args);
+        return builtin->CodegenWithTypes(builder, args, langTypes);
     }
 
     // Normal functions (user-defined)
-    if (m_functions.find(name) == m_functions.end())
+    if (m_module->functions.find(name) == m_module->functions.end())
     {
         Error("Unknown function: '{}'!\n", name);
         return nullptr;
     }
 
-    FunctionInfo& funcInfo = m_functions[name];
+    FunctionInfo& funcInfo = m_module->functions[name];
     llvm::Function* func = funcInfo.function;
 
     if (funcInfo.returnArrayInfo.has_value())
@@ -2221,14 +2214,14 @@ llvm::Value *Compiler::Compile_MemberCall(const std::string &ownerName, const st
         const std::string structVar = ownerName.substr(0, sep);
         const std::string fieldName = ownerName.substr(sep + 2);
 
-        if (fieldName.find("::") != std::string::npos || !m_structs.IsStructVar(structVar))
+        if (fieldName.find("::") != std::string::npos || !m_module->structs.IsStructVar(structVar))
         {
             Error("Member method call error: '{}' is not a struct field (only 'variable::field::method' is supported)\n", ownerName);
             return nullptr;
         }
 
-        const std::string structTypeName = m_structs.varToType.at(structVar);
-        const auto& fields = m_structs.fields.at(structTypeName);
+        const std::string structTypeName = m_module->structs.varToType.at(structVar);
+        const auto& fields = FindStruct(structTypeName)->fields;
         auto fieldIt = std::find_if(fields.begin(), fields.end(), [&](const StructAttributeToken& f) { return f.attributeName == fieldName; });
         if (fieldIt == fields.end())
         {
@@ -2236,7 +2229,7 @@ llvm::Value *Compiler::Compile_MemberCall(const std::string &ownerName, const st
             return nullptr;
         }
 
-        if (m_structs.HasType(fieldIt->attributeType))
+        if (FindStruct(fieldIt->attributeType))
         {
             Error("Member method call error: '{}' is a struct; nested struct fields aren't supported yet\n", ownerName);
             return nullptr;
@@ -2306,9 +2299,9 @@ llvm::Value *Compiler::Compile_MemberCall(const std::string &ownerName, const st
         ctx.typeName = "array";
         ctx.arrayInfo = &arrIt->second;
     }
-    else if (m_structs.IsStructVar(ownerName))
+    else if (m_module->structs.IsStructVar(ownerName))
     {
-        ctx.typeName = m_structs.varToType.at(ownerName);
+        ctx.typeName = m_module->structs.varToType.at(ownerName);
     }
     else if (var->Type()->isPointerTy())
     {
@@ -2320,14 +2313,14 @@ llvm::Value *Compiler::Compile_MemberCall(const std::string &ownerName, const st
         return nullptr;
     }
 
-    auto methodIt = m_memberMethods.find(ctx.typeName + "::" + methodName);
-    if (methodIt == m_memberMethods.end())
+    const MethodFunc* method = m_builtins.FindMemberMethod(ctx.typeName + "::" + methodName);
+    if (!method)
     {
         Error("Member method call error: '{}' has no method '{}'\n", ctx.typeName, methodName);
         return nullptr;
     }
 
-    return methodIt->second(*this, ctx);
+    return (*method)(*this, ctx);
 }
 
 llvm::Value *Compiler::Compile_ReturnNode(ReturnNode *node)
@@ -2494,72 +2487,28 @@ llvm::Value *Compiler::Compile_ModuleNode(ModuleNode *node)
 
     const std::string alias = node->GetAlias();
 
-    // snapshot what already exists so we know what the module adds
-    auto functionsBefore = m_functions;
-
-    // the module gets its own struct registry
-    auto importerStructs = std::move(m_structs);
-    m_structs = StructRegistry{};
+    m_modules.push_back(std::make_unique<ProgramModule>());
+    ProgramModule* importer = m_module;
+    importer->imports[alias] = m_modules.back().get();
+    m_module = m_modules.back().get();
 
     // swap in the module's filepath so any nested #module directives inside this file resolve relative to *it*, not the importer
     std::string savedFilepath = m_mainFilepath;
     m_mainFilepath = filepath.string();
 
-    // the module is compiled against its own, empty scope stack
+    // module-level code runs outside of any function
     auto savedScopes = std::move(m_scopes);
     auto savedFunctionScopeBase = m_functionScopeBase;
     m_scopes.clear();
     m_functionScopeBase.reset();
 
-    PushScope(); // scope 0: the module's globals
-
     CompileNode(parseResult.GetNode());
 
-    // record module-level variables (globals)
-    for (auto& [name, info] : m_scopes.back())
-        m_modules[alias].variables[name] = info;
-
-    // Reset to old saved vars
     m_scopes = std::move(savedScopes);
     m_functionScopeBase = savedFunctionScopeBase;
 
-    StructRegistry& moduleStructs = m_modules[alias].structs;
-    moduleStructs = std::move(m_structs);
-    m_structs = std::move(importerStructs);
-
-    for (const auto& structName : moduleStructs.publicTypes)
-    {
-        m_structs.types[alias + "::" + structName] = moduleStructs.types.at(structName);
-        m_structs.fields[alias + "::" + structName] = moduleStructs.fields.at(structName);
-    }
-
-    // record functions introduced by the module (new name, or one that replaced the importer's own)
-    for (auto& [name, funcInfo] : m_functions)
-    {
-        auto before = functionsBefore.find(name);
-        if (before == functionsBefore.end() || before->second.function != funcInfo.function)
-            m_modules[alias].functions[name] = funcInfo;
-    }
-
-    // m_functions only holds the importer's own functions: module functions are reached as 'alias::name' so take them back out and restore whatever the importer had under that name
-    for (auto& [name, funcInfo] : m_modules[alias].functions)
-    {
-        // the importer knows the module's public structs as 'alias::Name', and call sites compare against the declared parameter type
-        for (auto& typeName : funcInfo.paramTypeNames)
-        {
-            const std::string base = typeName.substr(0, typeName.find('['));
-            if (moduleStructs.publicTypes.count(base))
-                typeName = alias + "::" + base + typeName.substr(base.size());
-        }
-
-        auto before = functionsBefore.find(name);
-        if (before != functionsBefore.end())
-            m_functions[name] = before->second;
-        else
-            m_functions.erase(name);
-    }
-
     m_mainFilepath = savedFilepath;
+    m_module = importer;
 
     // info
     fmt::print(fmt::fg(fmt::color::lime_green) | fmt::emphasis::bold, "Compiled ");
@@ -2588,7 +2537,7 @@ llvm::Value *Compiler::Compile_LinkNode(LinkNode *node)
     // normalize
     filepath = std::filesystem::canonical(filepath);
 
-    m_linkedLibs[node->GetAlias()].path = filepath.string();
+    m_module->libraries[node->GetAlias()].path = filepath.string();
 
     return nullptr;
 }
@@ -2600,7 +2549,7 @@ llvm::Value *Compiler::Compile_ExternNode(ExternNode *node)
     const std::string& signature = node->GetSignature();
 
     // validate that the library was linked first
-    if (m_linkedLibs.find(moduleAlias) == m_linkedLibs.end())
+    if (m_module->libraries.find(moduleAlias) == m_module->libraries.end())
     {
         Error("Extern error: linked module alias '{}' not found. Did you forgot '#link \"lib.so\" as {}'\n", moduleAlias, moduleAlias);
         return nullptr;
@@ -2626,8 +2575,8 @@ llvm::Value *Compiler::Compile_ExternNode(ExternNode *node)
     // Logical (pre-ABI) types, the rest of the compiler reasons in terms of these
     // The real LLVM function signature is derived from these below via platform ABI classification
     llvm::Type* logicalReturnType;
-    if (m_structs.HasType(returnTypeString))
-        logicalReturnType = static_cast<llvm::Type*>(m_structs.types.at(returnTypeString));
+    if (const StructInfo* retStruct = FindStruct(returnTypeString))
+        logicalReturnType = static_cast<llvm::Type*>(retStruct->type);
     else
         logicalReturnType = StringToLLVMType(returnTypeString);
 
@@ -2642,7 +2591,8 @@ llvm::Value *Compiler::Compile_ExternNode(ExternNode *node)
             trimStr(typeToken);
             argTypeNames.push_back(typeToken);
             // Extern functions follow C ABI -> structs are passed by value, so map a struct name to its struct type, not a pointer
-            llvm::Type* argTy = m_structs.HasType(typeToken) ? static_cast<llvm::Type*>(m_structs.types.at(typeToken)) : StringToLLVMType(typeToken);
+            const StructInfo* argStruct = FindStruct(typeToken);
+            llvm::Type* argTy = argStruct ? static_cast<llvm::Type*>(argStruct->type) : StringToLLVMType(typeToken);
             logicalArgTypes.push_back(argTy);
         }
     }
@@ -2720,10 +2670,10 @@ llvm::Value *Compiler::Compile_ExternNode(ExternNode *node)
         }
     }
 
-    m_linkedLibs[moduleAlias].functions[functionName].function = func;
-    m_linkedLibs[moduleAlias].functions[functionName].returnTypeName = returnTypeString;
-    m_linkedLibs[moduleAlias].functions[functionName].paramTypeNames = argTypeNames;
-    m_linkedLibs[moduleAlias].functions[functionName].abi = abi;
+    m_module->libraries[moduleAlias].functions[functionName].function = func;
+    m_module->libraries[moduleAlias].functions[functionName].returnTypeName = returnTypeString;
+    m_module->libraries[moduleAlias].functions[functionName].paramTypeNames = argTypeNames;
+    m_module->libraries[moduleAlias].functions[functionName].abi = abi;
 
     return nullptr;
 }
@@ -2733,7 +2683,7 @@ llvm::Value *Compiler::Compile_StructDefNode(StructDefNode *node)
     std::string structName = std::get<std::string>(node->GetVarNameTok().GetValue());
 
     // avoid reregistering the same struct type
-    if (m_structs.HasType(structName))
+    if (m_module->structs.FindDefinition(structName))
     {
         fmt::print(fmt::fg(fmt::color::yellow) | fmt::emphasis::bold, "Struct warning: '" + structName + "' is already defined; Ignoring redefinition\n");
         return nullptr;
@@ -2771,11 +2721,7 @@ llvm::Value *Compiler::Compile_StructDefNode(StructDefNode *node)
     // create a named (non-opaque) struct type in this context
     llvm::StructType* structType = llvm::StructType::create(context, fieldTypes, structName);
 
-    m_structs.types[structName] = structType;
-    m_structs.fields[structName] = node->GetAttributeToks();
-
-    if (node->GetIsPublic())
-        m_structs.publicTypes.insert(structName);
+    m_module->structs.structDefinitions[structName] = { structType, node->GetAttributeToks(), node->GetIsPublic() };
 
     return nullptr;
 }
@@ -2810,7 +2756,7 @@ void Compiler::PopScope()
 {
     for (auto& [name, info] : m_scopes.back())
     {
-        m_structs.varToType.erase(name);
+        m_module->structs.varToType.erase(name);
         m_arrays.erase(name);
     }
     m_scopes.pop_back();
@@ -2823,32 +2769,18 @@ VarInfo *Compiler::FindVariable(const std::string &name)
         if (it->contains(name))
             return &(*it)[name];
     }
-    return nullptr;
+    
+    auto globalIt = m_module->variables.find(name);
+    return globalIt == m_module->variables.end() ? nullptr : &globalIt->second;
 }
 
 void Compiler::SetVariable(const std::string &name, VarInfo info)
 {
-    m_scopes.back()[name] = info;
-}
-
-void Compiler::RegisterMemberMethod(const std::string &typeName, const std::string &methodName, MethodFunc func)
-{
-    m_memberMethods[typeName + "::" + methodName] = std::move(func);
-}
-
-void Compiler::RegisterCompileTimeBuiltin(const std::string &name, int arity, CompileTimeFunc func)
-{
-    // arity < 0 means variadic; the wrapper keeps the check out of every individual builtin
-    m_compileTimeBuiltins[name] = [name, arity, func](Compiler& c, CallNode* node) -> llvm::Value*
-    {
-        if (arity >= 0 && (int)node->GetArgNodes().size() != arity)
-        {
-            std::cerr << name << " expects exactly " << arity << " argument(s). Got " << node->GetArgNodes().size() << "\n";
-            return nullptr;
-        }
-
-        return func(c, node);
-    };
+    // outside of any scope this is a module-level (global) variable
+    if (m_scopes.empty())
+        m_module->variables[name] = info;
+    else
+        m_scopes.back()[name] = info;
 }
 
 void Compiler::FlushPendingWriteBacks()
@@ -2956,15 +2888,16 @@ void Compiler::FreeStructListFields(const std::string &name, const VarInfo &info
     if (!info.alloca) // global
         return;
 
-    auto typeIt = m_structs.varToType.find(name);
+    auto typeIt = m_module->structs.varToType.find(name);
     auto* structTy = llvm::dyn_cast<llvm::StructType>(info.alloca->getAllocatedType());
-    if (!structTy || typeIt == m_structs.varToType.end() || !m_structs.HasListFields(typeIt->second))
+    const StructInfo* structInfo = typeIt == m_module->structs.varToType.end() ? nullptr : FindStruct(typeIt->second);
+    if (!structTy || !structInfo || !structInfo->HasListFields())
         return;
 
-    const auto& fields = m_structs.fields.at(typeIt->second);
+    const auto& fields = structInfo->fields;
     for (int i = 0; i < (int)fields.size(); ++i)
     {
-        if (m_structs.ListLenIndex(typeIt->second, i) < 0)
+        if (structInfo->ListLenIndex(i) < 0)
             continue;
 
         llvm::Value* bufPtr = builder.CreateStructGEP(structTy, info.alloca, (unsigned)i, fields[i].attributeName + "FreePtr");
@@ -2983,9 +2916,9 @@ std::string Compiler::ScanForStructParamUsage(const std::string &paramName, std:
         if (va->GetIsNamespaced() && va->GetNamespaceName().value() == paramName)
         {
             std::string fieldName = std::get<std::string>(va->GetVarNameToken().GetValue());
-            for (auto& [typeName, fields] : m_structs.fields)
+            for (auto& [typeName, structInfo] : m_module->structs.structDefinitions)
             {
-                for (auto& field : fields)
+                for (auto& field : structInfo.fields)
                 {
                     if (field.attributeName == fieldName)
                         return typeName;
@@ -3001,9 +2934,9 @@ std::string Compiler::ScanForStructParamUsage(const std::string &paramName, std:
         if (assign->GetIsNamespaced() && assign->GetNamespaceName().value() == paramName)
         {
             std::string fieldName = std::get<std::string>(assign->GetVarNameToken().GetValue());
-            for (auto& [typeName, fields] : m_structs.fields)
+            for (auto& [typeName, structInfo] : m_module->structs.structDefinitions)
             {
-                for (auto& field : fields)
+                for (auto& field : structInfo.fields)
                 {
                     if (field.attributeName == fieldName)
                         return typeName;
@@ -3034,21 +2967,17 @@ std::string Compiler::ScanForStructParamUsage(const std::string &paramName, std:
             const std::string ns = callee->GetNamespaceName().value();
             const std::string fnName = std::get<std::string>(callee->GetVarNameToken().GetValue());
 
-            auto externIt = m_linkedLibs.find(ns);
-            if (externIt != m_linkedLibs.end() && externIt->second.functions.count(fnName))
+            auto externIt = m_module->libraries.find(ns);
+            if (externIt != m_module->libraries.end() && externIt->second.functions.count(fnName))
             {
                 auto argNodes = call->GetArgNodes();
-                auto& paramTypeNames = m_linkedLibs[ns].functions[fnName].paramTypeNames;
+                auto& paramTypeNames = m_module->libraries[ns].functions[fnName].paramTypeNames;
 
                 for (size_t i = 0; i < argNodes.size() && i < paramTypeNames.size(); ++i)
                 {
                     auto* va = dynamic_cast<VarAccessNode*>(argNodes[i].get());
-                    if (va && !va->GetIsNamespaced() &&
-                        std::get<std::string>(va->GetVarNameToken().GetValue()) == paramName &&
-                        m_structs.HasType(paramTypeNames[i]))
-                    {
+                    if (va && !va->GetIsNamespaced() && std::get<std::string>(va->GetVarNameToken().GetValue()) == paramName && FindStruct(paramTypeNames[i]))
                         return paramTypeNames[i];
-                    }
                 }
             }
         }
@@ -3144,9 +3073,8 @@ llvm::Type *Compiler::InferenceExprType(std::shared_ptr<Node> node, const LocalT
         // 0. compiler constants
         if (!va->GetIsNamespaced())
         {
-            auto constantIt = m_constants.find(name);
-            if (constantIt != m_constants.end())
-                return constantIt->second->getType();
+            if (llvm::Constant* constant = m_builtins.FindConstant(name))
+                return constant->getType();
         }
  
         // 1. pre-pass local map (variables assigned above this point in the body)
@@ -3179,26 +3107,26 @@ llvm::Type *Compiler::InferenceExprType(std::shared_ptr<Node> node, const LocalT
 
                 // extern (C ABI) function: use the logical return-type name recorded at #extern-declaration time,
                 // the LLVM function's actual return type may be ABI-coerced or indirect and no longer matches the language-level type
-                auto externModIt = m_linkedLibs.find(namespaceName);
-                if (externModIt != m_linkedLibs.end() && externModIt->second.functions.count(calleeName))
+                auto externModIt = m_module->libraries.find(namespaceName);
+                if (externModIt != m_module->libraries.end() && externModIt->second.functions.count(calleeName))
                 {
-                    const std::string& retTypeName = m_linkedLibs[namespaceName].functions[calleeName].returnTypeName;
-                    if (m_structs.HasType(retTypeName))
-                        return m_structs.types.at(retTypeName);
+                    const std::string& retTypeName = m_module->libraries[namespaceName].functions[calleeName].returnTypeName;
+                    if (const StructInfo* retStruct = FindStruct(retTypeName))
+                        return retStruct->type;
                     return StringToLLVMType(retTypeName);
                 }
 
                 // cross-module Eugen++ function
-                auto modIt = m_modules.find(namespaceName);
-                if (modIt != m_modules.end() && modIt->second.functions.count(calleeName))
-                    return GetLogicalFunctionReturnType(modIt->second.functions.at(calleeName).function);
+                auto* importedModule = m_module->FindImport(namespaceName);
+                if (importedModule && importedModule->functions.count(calleeName))
+                    return GetLogicalFunctionReturnType(importedModule->functions.at(calleeName).function);
 
                 return builder.getInt32Ty();
             }
 
             std::string name = std::get<std::string>(va->GetVarNameToken().GetValue());
-            auto it = m_functions.find(name);
-            if (it != m_functions.end())
+            auto it = m_module->functions.find(name);
+            if (it != m_module->functions.end())
                 return GetLogicalFunctionReturnType(it->second.function);
         }
         return builder.getInt32Ty(); // forward/unknown call, assume i32
@@ -3356,254 +3284,260 @@ void Compiler::DeclareRuntimeFunctions()
     m_runtime.intToStr = DeclareExternalFunction("int_to_string", i8p, { i32 });
     m_runtime.free = DeclareExternalFunction("free", voidTy, { i8p });
     m_runtime.printf = DeclareExternalFunction("printf", i32, { i8p }, true);
-    m_runtime.inputStr = DeclareExternalFunction("input_str", i8p, {});
-    m_runtime.inputNum = DeclareExternalFunction("input_num", i32, {});
     m_runtime.malloc = DeclareExternalFunction("malloc", i8p, { i64 });
     m_runtime.strlen = DeclareExternalFunction("strlen", i64, { i8p });
-    m_runtime.system = DeclareExternalFunction("system", i32, { i8p });
-    m_runtime.random = DeclareExternalFunction("rand", i32, {});
-    m_runtime.randomize = DeclareExternalFunction("srand", voidTy, { i32 });
-    m_runtime.time = DeclareExternalFunction("time", i64, { i64->getPointerTo() });
 }
 
-void Compiler::RegisterBuiltinMethods()
+void Compiler::RegisterBuiltins()
 {
-    if (m_bareMetal)
-        return; // because they require libc
-
-    bool isWindows = llvm::Triple(module->getTargetTriple()).isOSWindows();
-
-    m_builtins["free"] = std::make_unique<BuiltinFree>(m_runtime.free);
-    m_builtins["print"] = std::make_unique<BuiltinPrint>(m_runtime.printf);
-    m_builtins["println"] = std::make_unique<BuiltinPrintln>(m_runtime.printf);
-    m_builtins["input_str"] = std::make_unique<BuiltinInputStr>(m_runtime.inputStr);
-    m_builtins["input_num"] = std::make_unique<BuiltinInputNum>(m_runtime.inputNum);
-    m_builtins["clear"] = std::make_unique<BuiltinClear>(m_runtime.system, isWindows);
-    m_builtins["system"] = std::make_unique<BuiltinSystem>(m_runtime.system);
-    m_builtins["random"] = std::make_unique<BuiltinRandom>(m_runtime.random);
-    m_builtins["randomize"] = std::make_unique<BuiltinRandomize>(m_runtime.randomize, m_runtime.time);
-}
-
-void Compiler::RegisterConstants()
-{
-    m_constants["true"] = llvm::ConstantInt::get(builder.getInt1Ty(), 1);
-    m_constants["false"] = llvm::ConstantInt::get(builder.getInt1Ty(), 0);
-
-    m_constants["null"] = llvm::ConstantPointerNull::get(llvm::PointerType::get(builder.getInt8Ty(), 0));
-
-    m_constants["math_pi"] = llvm::ConstantFP::get(builder.getDoubleTy(), 3.141592653589793);
-}
-
-void Compiler::RegisterBuiltinMemberMethods()
-{
-    // string::length()
-    RegisterMemberMethod("string", "length", [](Compiler& c, MemberCallContext& ctx) -> llvm::Value*
+    // # constants
     {
-        if (!ctx.node->GetArgNodes().empty())
-        {
-            std::cerr << "Method error: '" << ctx.ownerName << "::length()' takes no arguments\n";
-            return nullptr;
-        }
-        llvm::Value* strVal = c.builder.CreateLoad(ctx.ownerVar->Type(), ctx.ownerVar->Ptr(), ctx.ownerName);
-        llvm::Value* len64 = c.builder.CreateCall(c.m_runtime.strlen, { strVal }, ctx.ownerName + "Len");
-        return c.builder.CreateTrunc(len64, c.builder.getInt32Ty(), ctx.ownerName + "LenI32");
-    });
+        m_builtins.constants["true"] = llvm::ConstantInt::get(builder.getInt1Ty(), 1);
+        m_builtins.constants["false"] = llvm::ConstantInt::get(builder.getInt1Ty(), 0);
 
-    // arr::length() fixed arrays: compile-time constant | dyn arrays: read the runtime counter
-    RegisterMemberMethod("array", "length", [](Compiler& c, MemberCallContext& ctx) -> llvm::Value*
+        m_builtins.constants["null"] = llvm::ConstantPointerNull::get(llvm::PointerType::get(builder.getInt8Ty(), 0));
+
+        m_builtins.constants["math_pi"] = llvm::ConstantFP::get(builder.getDoubleTy(), 3.141592653589793);
+    }
+
+    // # compile-time functions
     {
-        if (!ctx.node->GetArgNodes().empty())
+        m_builtins.AddCompileTime("type_of", 1, [](Compiler& c, CallNode* node) -> llvm::Value*
         {
-            std::cerr << "Method error: '" << ctx.ownerName << "::length()' takes no arguments\n";
-            return nullptr;
-        }
+            std::shared_ptr<Node> arg = node->GetArgNodes()[0];
 
-        if (ctx.arrayInfo->isDynamic)
-            return c.builder.CreateLoad(c.builder.getInt32Ty(), ctx.arrayInfo->lengthAlloca, ctx.ownerName + "Len");
+            // checks if type_of(method()) or type_of(...::method()) is passed in
+            if (NodeContainsCall(arg))
+            {
+                std::cerr << "type_of: the argument must not contain a function or method call. type_of never evaluates its argument, so the call would silently not run\n";
+                return nullptr;
+            }
 
-        return llvm::ConstantInt::get(c.builder.getInt32Ty(), (uint64_t)ctx.arrayInfo->length);
-    });
+            std::string typeName = c.ResolveStaticTypeName(arg);
+            if (typeName == "unknown")
+            {
+                std::cerr << "type_of: could not determine the type of the argument at compile time\n";
+                return nullptr;
+            }
+            
+            return c.builder.CreateGlobalStringPtr(typeName, "typeOfTmp");
+        });
+    }
 
-    // arr::append(x) dyn arrays: Reallocs to exactly (length+1) elements each call
-    RegisterMemberMethod("array", "append", [](Compiler& c, MemberCallContext& ctx) -> llvm::Value*
+    // # member methods
     {
-        if (!ctx.arrayInfo->isDynamic)
+        // string::length()
+        m_builtins.AddMemberMethod("string", "length", [](Compiler& c, MemberCallContext& ctx) -> llvm::Value*
         {
-            std::cerr << "Method error: '" << ctx.ownerName << "::append()' -> cannot append to a fixed-size array\n";
-            return nullptr;
-        }
-        if (ctx.node->GetArgNodes().size() != 1)
+            if (!ctx.node->GetArgNodes().empty())
+            {
+                std::cerr << "Method error: '" << ctx.ownerName << "::length()' takes no arguments\n";
+                return nullptr;
+            }
+            llvm::Value* strVal = c.builder.CreateLoad(ctx.ownerVar->Type(), ctx.ownerVar->Ptr(), ctx.ownerName);
+            llvm::Value* len64 = c.builder.CreateCall(c.m_runtime.strlen, { strVal }, ctx.ownerName + "Len");
+            return c.builder.CreateTrunc(len64, c.builder.getInt32Ty(), ctx.ownerName + "LenI32");
+        });
+        
+        // arr::length()
+        m_builtins.AddMemberMethod("array", "length", [](Compiler& c, MemberCallContext& ctx) -> llvm::Value*
         {
-            std::cerr << "Method error: '" << ctx.ownerName << "::append()' -> expects 1 argument\n";
-            return nullptr;
-        }
+            if (!ctx.node->GetArgNodes().empty())
+            {
+                std::cerr << "Method error: '" << ctx.ownerName << "::length()' takes no arguments\n";
+                return nullptr;
+            }
 
-        llvm::Type* elemTy = ctx.arrayInfo->elementType;
-        llvm::Value* newElem = c.CompileNode(ctx.node->GetArgNodes()[0]);
-        if (!newElem)
-            return nullptr;
-        if (newElem->getType() != elemTy && newElem->getType()->isIntegerTy() && elemTy->isIntegerTy())
-            newElem = c.builder.CreateIntCast(newElem, elemTy, true, "appendElemCast");
-        if (newElem->getType() != elemTy)
+            // read the runtime counter
+            if (ctx.arrayInfo->isDynamic)
+                return c.builder.CreateLoad(c.builder.getInt32Ty(), ctx.arrayInfo->lengthAlloca, ctx.ownerName + "Len");
+
+            // compile-time constant
+            return llvm::ConstantInt::get(c.builder.getInt32Ty(), (uint64_t)ctx.arrayInfo->length);
+        });
+
+        // arr::append(x) dyn arrays: Reallocs to exactly (length+1) elements each call
+        m_builtins.AddMemberMethod("array", "append", [](Compiler& c, MemberCallContext& ctx) -> llvm::Value*
         {
-            std::cerr << "Method error: '" << ctx.ownerName << "::append()' -> element type mismatch\n";
-            return nullptr;
-        }
+            if (!ctx.arrayInfo->isDynamic)
+            {
+                std::cerr << "Method error: '" << ctx.ownerName << "::append()' -> cannot append to a fixed-size array\n";
+                return nullptr;
+            }
+            if (ctx.node->GetArgNodes().size() != 1)
+            {
+                std::cerr << "Method error: '" << ctx.ownerName << "::append()' -> expects 1 argument\n";
+                return nullptr;
+            }
 
-        const llvm::DataLayout& dl = c.module->getDataLayout();
-        llvm::Constant* elemSize = llvm::ConstantInt::get(c.builder.getInt64Ty(), dl.getTypeAllocSize(elemTy));
+            llvm::Type* elemTy = ctx.arrayInfo->elementType;
+            llvm::Value* newElem = c.CompileNode(ctx.node->GetArgNodes()[0]);
+            if (!newElem)
+                return nullptr;
+            if (newElem->getType() != elemTy && newElem->getType()->isIntegerTy() && elemTy->isIntegerTy())
+                newElem = c.builder.CreateIntCast(newElem, elemTy, true, "appendElemCast");
+            if (newElem->getType() != elemTy)
+            {
+                std::cerr << "Method error: '" << ctx.ownerName << "::append()' -> element type mismatch\n";
+                return nullptr;
+            }
 
-        llvm::Value* curLen   = c.builder.CreateLoad(c.builder.getInt32Ty(), ctx.arrayInfo->lengthAlloca, ctx.ownerName + "Len");
-        llvm::Value* newLen   = c.builder.CreateAdd(curLen, c.builder.getInt32(1), ctx.ownerName + "NewLen");
-        llvm::Value* curLen64 = c.builder.CreateZExt(curLen, c.builder.getInt64Ty());
-        llvm::Value* newLen64 = c.builder.CreateZExt(newLen, c.builder.getInt64Ty());
+            const llvm::DataLayout& dl = c.module->getDataLayout();
+            llvm::Constant* elemSize = llvm::ConstantInt::get(c.builder.getInt64Ty(), dl.getTypeAllocSize(elemTy));
 
-        llvm::Value* newRaw  = c.builder.CreateCall(c.m_runtime.malloc, { c.builder.CreateMul(newLen64, elemSize) }, ctx.ownerName + "Raw");
-        llvm::Value* newBase = c.builder.CreateBitCast(newRaw, llvm::PointerType::get(elemTy, 0), ctx.ownerName + "Ptr");
-        llvm::Value* oldBase = c.builder.CreateLoad(llvm::PointerType::get(elemTy, 0), ctx.ownerVar->alloca, ctx.ownerName);
+            llvm::Value* curLen   = c.builder.CreateLoad(c.builder.getInt32Ty(), ctx.arrayInfo->lengthAlloca, ctx.ownerName + "Len");
+            llvm::Value* newLen   = c.builder.CreateAdd(curLen, c.builder.getInt32(1), ctx.ownerName + "NewLen");
+            llvm::Value* curLen64 = c.builder.CreateZExt(curLen, c.builder.getInt64Ty());
+            llvm::Value* newLen64 = c.builder.CreateZExt(newLen, c.builder.getInt64Ty());
 
-        llvm::Align align(dl.getABITypeAlign(elemTy));
-        c.builder.CreateMemCpy(newBase, align, oldBase, align, c.builder.CreateMul(curLen64, elemSize));
+            llvm::Value* newRaw  = c.builder.CreateCall(c.m_runtime.malloc, { c.builder.CreateMul(newLen64, elemSize) }, ctx.ownerName + "Raw");
+            llvm::Value* newBase = c.builder.CreateBitCast(newRaw, llvm::PointerType::get(elemTy, 0), ctx.ownerName + "Ptr");
+            llvm::Value* oldBase = c.builder.CreateLoad(llvm::PointerType::get(elemTy, 0), ctx.ownerVar->alloca, ctx.ownerName);
 
-        llvm::Value* elemPtr = c.builder.CreateGEP(elemTy, newBase, curLen, ctx.ownerName + "AppendPtr");
-        c.builder.CreateStore(newElem, elemPtr);
+            llvm::Align align(dl.getABITypeAlign(elemTy));
+            c.builder.CreateMemCpy(newBase, align, oldBase, align, c.builder.CreateMul(curLen64, elemSize));
 
-        llvm::Value* oldRaw = c.builder.CreateBitCast(oldBase, c.builder.getInt8Ty()->getPointerTo(), ctx.ownerName + "OldRaw");
-        c.builder.CreateCall(c.m_runtime.free, { oldRaw });
-        c.m_heapValues.erase(oldBase);
-        c.m_heapValues.insert(newBase);
+            llvm::Value* elemPtr = c.builder.CreateGEP(elemTy, newBase, curLen, ctx.ownerName + "AppendPtr");
+            c.builder.CreateStore(newElem, elemPtr);
 
-        c.builder.CreateStore(newBase, ctx.ownerVar->alloca);
-        c.builder.CreateStore(newLen, ctx.arrayInfo->lengthAlloca);
+            llvm::Value* oldRaw = c.builder.CreateBitCast(oldBase, c.builder.getInt8Ty()->getPointerTo(), ctx.ownerName + "OldRaw");
+            c.builder.CreateCall(c.m_runtime.free, { oldRaw });
+            c.m_heapValues.erase(oldBase);
+            c.m_heapValues.insert(newBase);
 
-        return newLen;
-    });
+            c.builder.CreateStore(newBase, ctx.ownerVar->alloca);
+            c.builder.CreateStore(newLen, ctx.arrayInfo->lengthAlloca);
 
-    // arr::pop() dyn arrays: Removes and returns the last element
-    RegisterMemberMethod("array", "pop", [](Compiler& c, MemberCallContext& ctx) -> llvm::Value*
+            return newLen;
+        });
+
+        // arr::pop() dyn arrays: Removes and returns the last element
+        m_builtins.AddMemberMethod("array", "pop", [](Compiler& c, MemberCallContext& ctx) -> llvm::Value*
+        {
+            if (!ctx.arrayInfo->isDynamic)
+            {
+                std::cerr << "Method error: '" << ctx.ownerName << "::pop()' -> cannot pop from a fixed-size array\n";
+                return nullptr;
+            }
+            if (!ctx.node->GetArgNodes().empty())
+            {
+                std::cerr << "Method error: '" << ctx.ownerName << "::pop()' -> takes no arguments\n";
+                return nullptr;
+            }
+
+            llvm::Type* elemTy = ctx.arrayInfo->elementType;
+            llvm::Value* curLen = c.builder.CreateLoad(c.builder.getInt32Ty(), ctx.arrayInfo->lengthAlloca, ctx.ownerName + "Len");
+            llvm::Value* newLen = c.builder.CreateSub(curLen, c.builder.getInt32(1), ctx.ownerName + "NewLen");
+
+            llvm::Value* base = c.builder.CreateLoad(llvm::PointerType::get(elemTy, 0), ctx.ownerVar->alloca, ctx.ownerName);
+            llvm::Value* elemPtr = c.builder.CreateGEP(elemTy, base, newLen, ctx.ownerName + "PopPtr");
+            llvm::Value* popped = c.builder.CreateLoad(elemTy, elemPtr, ctx.ownerName + "Popped");
+
+            c.builder.CreateStore(newLen, ctx.arrayInfo->lengthAlloca);
+
+            return popped;
+        });
+
+        // arr::extend(other) dyn arrays only. `other` must be another array variable of the same element type (fixed/dyn)
+        // Returns the new length
+        m_builtins.AddMemberMethod("array", "extend", [](Compiler& c, MemberCallContext& ctx) -> llvm::Value*
+        {
+            if (!ctx.arrayInfo->isDynamic)
+            {
+                std::cerr << "Method error: '" << ctx.ownerName << "::extend()' -> cannot extend a fixed-size array\n";
+                return nullptr;
+            }
+            if (ctx.node->GetArgNodes().size() != 1)
+            {
+                std::cerr << "Method error: '" << ctx.ownerName << "::extend()' -> expects 1 argument (another array)\n";
+                return nullptr;
+            }
+
+            auto* otherVA = dynamic_cast<VarAccessNode*>(ctx.node->GetArgNodes()[0].get());
+            if (!otherVA || otherVA->GetIsNamespaced())
+            {
+                std::cerr << "Method error: '" << ctx.ownerName << "::extend()' -> argument must be another array variable\n";
+                return nullptr;
+            }
+            std::string otherName = std::get<std::string>(otherVA->GetVarNameToken().GetValue());
+
+            VarInfo* otherVar = c.FindVariable(otherName);
+            auto otherIt = c.m_arrays.find(otherName);
+            if (!otherVar || otherIt == c.m_arrays.end())
+            {
+                std::cerr << "Method error: '" << otherName << "' is not a known array variable\n";
+                return nullptr;
+            }
+
+            ArrayInfo& otherInfo = otherIt->second;
+            llvm::Type* elemTy = ctx.arrayInfo->elementType;
+            if (otherInfo.elementType != elemTy)
+            {
+                std::cerr << "Method error: '" << ctx.ownerName << "::extend()' -> element type mismatch with '" << otherName << "'\n";
+                return nullptr;
+            }
+
+            const llvm::DataLayout& dl = c.module->getDataLayout();
+            llvm::Constant* elemSize = llvm::ConstantInt::get(c.builder.getInt64Ty(), dl.getTypeAllocSize(elemTy));
+            llvm::Align align(dl.getABITypeAlign(elemTy));
+
+            llvm::Value* curLen = c.builder.CreateLoad(c.builder.getInt32Ty(), ctx.arrayInfo->lengthAlloca, ctx.ownerName + "Len");
+            llvm::Value* otherLen = otherInfo.isDynamic
+                ? static_cast<llvm::Value*>(c.builder.CreateLoad(c.builder.getInt32Ty(), otherInfo.lengthAlloca, otherName + "Len"))
+                : static_cast<llvm::Value*>(llvm::ConstantInt::get(c.builder.getInt32Ty(), (uint64_t)otherInfo.length));
+
+            llvm::Value* newLen = c.builder.CreateAdd(curLen, otherLen, ctx.ownerName + "NewLen");
+            llvm::Value* curLen64   = c.builder.CreateZExt(curLen, c.builder.getInt64Ty());
+            llvm::Value* otherLen64 = c.builder.CreateZExt(otherLen, c.builder.getInt64Ty());
+            llvm::Value* newLen64   = c.builder.CreateZExt(newLen, c.builder.getInt64Ty());
+
+            llvm::Value* newRaw  = c.builder.CreateCall(c.m_runtime.malloc, { c.builder.CreateMul(newLen64, elemSize) }, ctx.ownerName + "Raw");
+            llvm::Value* newBase = c.builder.CreateBitCast(newRaw, llvm::PointerType::get(elemTy, 0), ctx.ownerName + "Ptr");
+            llvm::Value* oldBase = c.builder.CreateLoad(llvm::PointerType::get(elemTy, 0), ctx.ownerVar->alloca, ctx.ownerName);
+
+            c.builder.CreateMemCpy(newBase, align, oldBase, align, c.builder.CreateMul(curLen64, elemSize));
+
+            llvm::Value* otherBase = c.GetArrayElementPtr(otherVar->alloca, elemTy, otherInfo.length, otherInfo.isDynamic,
+                                                            c.builder.getInt32(0), otherName);
+            llvm::Value* destPtr = c.builder.CreateGEP(elemTy, newBase, curLen, ctx.ownerName + "ExtendDestPtr");
+            c.builder.CreateMemCpy(destPtr, align, otherBase, align, c.builder.CreateMul(otherLen64, elemSize));
+
+            llvm::Value* oldRaw = c.builder.CreateBitCast(oldBase, c.builder.getInt8Ty()->getPointerTo(), ctx.ownerName + "OldRaw");
+            c.builder.CreateCall(c.m_runtime.free, { oldRaw });
+            c.m_heapValues.erase(oldBase);
+            c.m_heapValues.insert(newBase);
+
+            c.builder.CreateStore(newBase, ctx.ownerVar->alloca);
+            c.builder.CreateStore(newLen, ctx.arrayInfo->lengthAlloca);
+
+            return newLen;
+        });
+    }
+
+    // # functions
     {
-        if (!ctx.arrayInfo->isDynamic)
-        {
-            std::cerr << "Method error: '" << ctx.ownerName << "::pop()' -> cannot pop from a fixed-size array\n";
-            return nullptr;
-        }
-        if (!ctx.node->GetArgNodes().empty())
-        {
-            std::cerr << "Method error: '" << ctx.ownerName << "::pop()' -> takes no arguments\n";
-            return nullptr;
-        }
+        if (m_bareMetal)
+        return; // they require libc
 
-        llvm::Type* elemTy = ctx.arrayInfo->elementType;
-        llvm::Value* curLen = c.builder.CreateLoad(c.builder.getInt32Ty(), ctx.arrayInfo->lengthAlloca, ctx.ownerName + "Len");
-        llvm::Value* newLen = c.builder.CreateSub(curLen, c.builder.getInt32(1), ctx.ownerName + "NewLen");
+        llvm::Type* i8p    = builder.getInt8Ty()->getPointerTo();
+        llvm::Type* i32    = builder.getInt32Ty();
+        llvm::Type* i64    = builder.getInt64Ty();
+        llvm::Type* voidTy = llvm::Type::getVoidTy(context);
 
-        llvm::Value* base = c.builder.CreateLoad(llvm::PointerType::get(elemTy, 0), ctx.ownerVar->alloca, ctx.ownerName);
-        llvm::Value* elemPtr = c.builder.CreateGEP(elemTy, base, newLen, ctx.ownerName + "PopPtr");
-        llvm::Value* popped = c.builder.CreateLoad(elemTy, elemPtr, ctx.ownerName + "Popped");
+        const bool isWindows = llvm::Triple(module->getTargetTriple()).isOSWindows();
+        llvm::Function* systemFunc = DeclareExternalFunction("system", i32, { i8p });
 
-        c.builder.CreateStore(newLen, ctx.arrayInfo->lengthAlloca);
-
-        return popped;
-    });
-
-    // arr::extend(other) dyn arrays only. `other` must be another array variable of the same element type (fixed/dyn)
-    // Returns the new length
-    RegisterMemberMethod("array", "extend", [](Compiler& c, MemberCallContext& ctx) -> llvm::Value*
-    {
-        if (!ctx.arrayInfo->isDynamic)
-        {
-            std::cerr << "Method error: '" << ctx.ownerName << "::extend()' -> cannot extend a fixed-size array\n";
-            return nullptr;
-        }
-        if (ctx.node->GetArgNodes().size() != 1)
-        {
-            std::cerr << "Method error: '" << ctx.ownerName << "::extend()' -> expects 1 argument (another array)\n";
-            return nullptr;
-        }
-
-        auto* otherVA = dynamic_cast<VarAccessNode*>(ctx.node->GetArgNodes()[0].get());
-        if (!otherVA || otherVA->GetIsNamespaced())
-        {
-            std::cerr << "Method error: '" << ctx.ownerName << "::extend()' -> argument must be another array variable\n";
-            return nullptr;
-        }
-        std::string otherName = std::get<std::string>(otherVA->GetVarNameToken().GetValue());
-
-        VarInfo* otherVar = c.FindVariable(otherName);
-        auto otherIt = c.m_arrays.find(otherName);
-        if (!otherVar || otherIt == c.m_arrays.end())
-        {
-            std::cerr << "Method error: '" << otherName << "' is not a known array variable\n";
-            return nullptr;
-        }
-
-        ArrayInfo& otherInfo = otherIt->second;
-        llvm::Type* elemTy = ctx.arrayInfo->elementType;
-        if (otherInfo.elementType != elemTy)
-        {
-            std::cerr << "Method error: '" << ctx.ownerName << "::extend()' -> element type mismatch with '" << otherName << "'\n";
-            return nullptr;
-        }
-
-        const llvm::DataLayout& dl = c.module->getDataLayout();
-        llvm::Constant* elemSize = llvm::ConstantInt::get(c.builder.getInt64Ty(), dl.getTypeAllocSize(elemTy));
-        llvm::Align align(dl.getABITypeAlign(elemTy));
-
-        llvm::Value* curLen = c.builder.CreateLoad(c.builder.getInt32Ty(), ctx.arrayInfo->lengthAlloca, ctx.ownerName + "Len");
-        llvm::Value* otherLen = otherInfo.isDynamic
-            ? static_cast<llvm::Value*>(c.builder.CreateLoad(c.builder.getInt32Ty(), otherInfo.lengthAlloca, otherName + "Len"))
-            : static_cast<llvm::Value*>(llvm::ConstantInt::get(c.builder.getInt32Ty(), (uint64_t)otherInfo.length));
-
-        llvm::Value* newLen = c.builder.CreateAdd(curLen, otherLen, ctx.ownerName + "NewLen");
-        llvm::Value* curLen64   = c.builder.CreateZExt(curLen, c.builder.getInt64Ty());
-        llvm::Value* otherLen64 = c.builder.CreateZExt(otherLen, c.builder.getInt64Ty());
-        llvm::Value* newLen64   = c.builder.CreateZExt(newLen, c.builder.getInt64Ty());
-
-        llvm::Value* newRaw  = c.builder.CreateCall(c.m_runtime.malloc, { c.builder.CreateMul(newLen64, elemSize) }, ctx.ownerName + "Raw");
-        llvm::Value* newBase = c.builder.CreateBitCast(newRaw, llvm::PointerType::get(elemTy, 0), ctx.ownerName + "Ptr");
-        llvm::Value* oldBase = c.builder.CreateLoad(llvm::PointerType::get(elemTy, 0), ctx.ownerVar->alloca, ctx.ownerName);
-
-        c.builder.CreateMemCpy(newBase, align, oldBase, align, c.builder.CreateMul(curLen64, elemSize));
-
-        llvm::Value* otherBase = c.GetArrayElementPtr(otherVar->alloca, elemTy, otherInfo.length, otherInfo.isDynamic,
-                                                        c.builder.getInt32(0), otherName);
-        llvm::Value* destPtr = c.builder.CreateGEP(elemTy, newBase, curLen, ctx.ownerName + "ExtendDestPtr");
-        c.builder.CreateMemCpy(destPtr, align, otherBase, align, c.builder.CreateMul(otherLen64, elemSize));
-
-        llvm::Value* oldRaw = c.builder.CreateBitCast(oldBase, c.builder.getInt8Ty()->getPointerTo(), ctx.ownerName + "OldRaw");
-        c.builder.CreateCall(c.m_runtime.free, { oldRaw });
-        c.m_heapValues.erase(oldBase);
-        c.m_heapValues.insert(newBase);
-
-        c.builder.CreateStore(newBase, ctx.ownerVar->alloca);
-        c.builder.CreateStore(newLen, ctx.arrayInfo->lengthAlloca);
-
-        return newLen;
-    });
-}
-
-void Compiler::RegisterCompileTimeBuiltins()
-{
-    RegisterCompileTimeBuiltin("type_of", 1, [](Compiler& c, CallNode* node) -> llvm::Value*
-    {
-        std::shared_ptr<Node> arg = node->GetArgNodes()[0];
-
-        // checks if type_of(method()) or type_of(...::method()) is passed in
-        if (NodeContainsCall(arg))
-        {
-            std::cerr << "type_of: the argument must not contain a function or method call. type_of never evaluates its argument, so the call would silently not run\n";
-            return nullptr;
-        }
-
-        std::string typeName = c.ResolveStaticTypeName(arg);
-        if (typeName == "unknown")
-        {
-            std::cerr << "type_of: could not determine the type of the argument at compile time\n";
-            return nullptr;
-        }
-
-        return c.builder.CreateGlobalStringPtr(typeName, "typeOfTmp");
-    });
+        auto& functions = m_builtins.functions;
+        functions["free"]       = std::make_unique<BuiltinFree>(m_runtime.free);
+        functions["print"]      = std::make_unique<BuiltinPrint>(m_runtime.printf, false);
+        functions["println"]    = std::make_unique<BuiltinPrint>(m_runtime.printf, true);
+        functions["input_str"]  = std::make_unique<BuiltinInputStr>(DeclareExternalFunction("input_str", i8p, {}));
+        functions["input_num"]  = std::make_unique<BuiltinInputNum>(DeclareExternalFunction("input_num", i32, {}));
+        functions["clear"]      = std::make_unique<BuiltinClear>(systemFunc, isWindows);
+        functions["system"]     = std::make_unique<BuiltinSystem>(systemFunc);
+        functions["random"]     = std::make_unique<BuiltinRandom>(DeclareExternalFunction("rand", i32, {}));
+        functions["randomize"]  = std::make_unique<BuiltinRandomize>(DeclareExternalFunction("srand", voidTy, { i32 }), DeclareExternalFunction("time", i64, { i64->getPointerTo() }));
+    }
 }
 
 llvm::AllocaInst *Compiler::CreateEntryBlockAlloca(const std::string &name, llvm::Type *type)
@@ -3620,6 +3554,21 @@ llvm::Value *Compiler::IntToString(llvm::Value *val)
     llvm::Value* intToStrVal = builder.CreateCall(m_runtime.intToStr, { val }, "intStrTmp");
     m_heapValues.insert(intToStrVal);
     return intToStrVal;
+}
+
+const StructInfo *Compiler::FindStruct(const std::string &typeName)
+{
+    auto lookup = m_module->FindStruct(typeName);
+    if (lookup.isPrivate)
+    {
+        const size_t sep = typeName.rfind("::");
+        const std::string alias = typeName.substr(0, sep);
+        const std::string structName = typeName.substr(sep + 2);
+
+        Error("Struct '{}' is not public in module '{}' and therefore cannot be used\nDeclare it like \"{} :: struct\" to make it public\n", structName, alias, structName);
+    }
+
+    return lookup.info;
 }
 
 // Supported primitive names:
@@ -3643,8 +3592,7 @@ llvm::Type *Compiler::StringToLLVMType(const std::string &typeName)
     if (llvm::Type* ty = TryStringToLLVMType(typeName))
         return ty;
 
-    if (!ReportPrivateModuleStruct(typeName))
-        Error("StringToLLVMType: unknown type '{}'\n", typeName);
+    Error("StringToLLVMType: unknown type '{}'\n", typeName);
 
     return builder.getInt32Ty();
 }
@@ -3688,9 +3636,8 @@ llvm::Type *Compiler::TryStringToLLVMType(const std::string &typeName)
         return llvm::Type::getVoidTy(context);
 
     // named struct defined earlier. Passed by pointer when used as a parameter
-    auto it = m_structs.types.find(typeName);
-    if (it != m_structs.types.end())
-        return llvm::PointerType::get(it->second, 0);
+    if (const StructInfo* structInfo = FindStruct(typeName))
+        return llvm::PointerType::get(structInfo->type, 0);
 
     return nullptr;
 }
@@ -3712,36 +3659,14 @@ std::string Compiler::LLVMTypeToString(llvm::Type *type)
 
     if (type->isStructTy())
     {
-        for (auto& [typeName, structTy] : m_structs.types)
-            if (structTy == type)
-                return typeName;
-
-        return "struct";
+        std::string structName = m_module->structs.NameOf(type);
+        return structName.empty() ? "struct" : structName;
     }
 
     if (type->isPointerTy())
         return "string";
 
     return "unknown";
-}
-
-// 'alias::Name' (array suffix allowed) naming a struct that its module declared without '::': reports it and returns true
-bool Compiler::ReportPrivateModuleStruct(const std::string &typeName)
-{
-    const size_t sep = typeName.find("::");
-    if (sep == std::string::npos)
-        return false;
-
-    const std::string alias = typeName.substr(0, sep);
-    std::string structName = typeName.substr(sep + 2);
-    structName = structName.substr(0, structName.find('['));
-
-    auto modIt = m_modules.find(alias);
-    if (modIt == m_modules.end() || !modIt->second.structs.HasType(structName) || modIt->second.structs.publicTypes.count(structName))
-        return false;
-
-    Error("Struct '{}' is not public in module '{}' and therefore cannot be used\nDeclare it like \"{} :: struct\" to make it public\n", structName, alias, structName);
-    return true;
 }
 
 bool Compiler::IsNumericTypeName(const std::string &typeName)
@@ -3822,7 +3747,7 @@ llvm::Value *Compiler::Compile_CharArrayFromString(VarAssignNode *node, const st
     return alloca;
 }
 
-bool Compiler::Compile_CallArguments(llvm::Function *func, const FunctionInfo &funcInfo, const std::string &displayName, CallNode *node, std::vector<llvm::Value *> &args)
+bool Compiler::Compile_CallArguments(llvm::Function *func, const FunctionInfo &funcInfo, const std::string &displayName, CallNode *node, std::vector<llvm::Value *> &args, const std::string &moduleAlias)
 {
     const size_t requiredParamCount = funcInfo.paramTypeNames.size();
     std::vector<std::shared_ptr<Node>> argNodes = node->GetArgNodes();
@@ -3838,7 +3763,17 @@ bool Compiler::Compile_CallArguments(llvm::Function *func, const FunctionInfo &f
     for (size_t i = 0; i < argNodes.size(); ++i)
     {
         auto& argNode = argNodes[i];
-        const std::string declaredType = funcInfo.paramTypeNames[i];
+        std::string declaredType = funcInfo.paramTypeNames[i];
+        if (!moduleAlias.empty())
+        {
+            // the declared type is relative to the module the function belongs to, the caller knows that module's public structs as 'alias::Name'
+            const std::string base = declaredType.substr(0, declaredType.find('['));
+            ProgramModule* owner = m_module->FindImport(moduleAlias);
+            const StructInfo* ownStruct = owner ? owner->structs.FindDefinition(base) : nullptr;
+            if (ownStruct && ownStruct->isPublic)
+                declaredType = moduleAlias + "::" + base + declaredType.substr(base.size());
+        }
+
         const bool byRef = i < funcInfo.paramByRef.size() && funcInfo.paramByRef[i];
 
         auto fail = [&](const std::string& why)
@@ -3884,10 +3819,11 @@ bool Compiler::Compile_CallArguments(llvm::Function *func, const FunctionInfo &f
             }
             else if (allocTy->isPointerTy())
             {
-                auto tIt = m_structs.varToType.find(varName);
-                if (tIt != m_structs.varToType.end() && m_structs.types.count(tIt->second))
+                auto tIt = m_module->structs.varToType.find(varName);
+                const StructInfo* varStruct = tIt == m_module->structs.varToType.end() ? nullptr : FindStruct(tIt->second);
+                if (varStruct)
                 {
-                    structTy = m_structs.types.at(tIt->second);
+                    structTy = varStruct->type;
                     structPtr = builder.CreateLoad(allocTy, var->alloca, varName);
                 }
             }
@@ -4038,7 +3974,7 @@ std::string Compiler::GetExprLangType(const std::shared_ptr<Node> &node)
             return arrIt->second.elementLangType;
 
         VarInfo* var = FindVariable(name);
-        if (var && var->Type() == builder.getInt8Ty()->getPointerTo() && !m_structs.IsStructVar(name))
+        if (var && var->Type() == builder.getInt8Ty()->getPointerTo() && !m_module->structs.IsStructVar(name))
             return "char"; // indexing a plain string yields a char
 
         return "";
@@ -4099,18 +4035,18 @@ llvm::Value *Compiler::GetArrayElementPtr(llvm::AllocaInst *alloca, llvm::Type *
 // 'lenPtr' receives the hidden length slot of a '[dyn]' field (nullptr for other fields)
 llvm::Value *Compiler::GetStructFieldPtr(const std::string &structVarName, const std::string &fieldName, llvm::Type *&fieldTy, llvm::Value *index, llvm::Value **lenPtr)
 {
-    const std::string structTypeName = m_structs.varToType.at(structVarName);
+    const std::string structTypeName = m_module->structs.varToType.at(structVarName);
 
-    auto fieldsIt = m_structs.fields.find(structTypeName);
-    if (fieldsIt == m_structs.fields.end())
+    const StructInfo* structInfo = FindStruct(structTypeName);
+    if (!structInfo)
     {
         Error("No fields known for struct '{}'\n", structTypeName);
         return nullptr;
     }
 
     int fieldIdx = -1;
-    for (int i = 0; i < (int)fieldsIt->second.size(); ++i)
-        if (fieldsIt->second[i].attributeName == fieldName)
+    for (int i = 0; i < (int)structInfo->fields.size(); ++i)
+        if (structInfo->fields[i].attributeName == fieldName)
         {
             fieldIdx = i;
             break;
@@ -4129,14 +4065,14 @@ llvm::Value *Compiler::GetStructFieldPtr(const std::string &structVarName, const
         return nullptr;
     }
 
-    llvm::StructType* structTy = m_structs.types.at(structTypeName);
+    llvm::StructType* structTy = structInfo->type;
     llvm::Value* structPtr = var->alloca->getAllocatedType()->isStructTy() ? static_cast<llvm::Value*>(var->alloca)
         : builder.CreateLoad(var->alloca->getAllocatedType(), var->alloca, structVarName);
 
     fieldTy = structTy->getElementType((unsigned)fieldIdx);
     llvm::Value* fieldPtr = builder.CreateStructGEP(structTy, structPtr, (unsigned)fieldIdx, fieldName + "Ptr");
 
-    const int lenIdx = m_structs.ListLenIndex(structTypeName, fieldIdx);
+    const int lenIdx = structInfo->ListLenIndex(fieldIdx);
     llvm::Value* lenFieldPtr = lenIdx >= 0 ? builder.CreateStructGEP(structTy, structPtr, (unsigned)lenIdx, fieldName + "LenPtr") : nullptr;
     if (lenPtr)
         *lenPtr = lenFieldPtr;
@@ -4147,7 +4083,7 @@ llvm::Value *Compiler::GetStructFieldPtr(const std::string &structVarName, const
     // element of a '[dyn]' list field: bounds check against the stored length
     if (lenFieldPtr)
     {
-        llvm::Type* elemTy = ParseArrayTypeName(fieldsIt->second[fieldIdx].attributeType)->elementType;
+        llvm::Type* elemTy = ParseArrayTypeName(structInfo->fields[fieldIdx].attributeType)->elementType;
         llvm::Value* len = builder.CreateLoad(builder.getInt32Ty(), lenFieldPtr, fieldName + "Len");
         llvm::Value* inBounds = builder.CreateAnd(builder.CreateICmpSGE(index, builder.getInt32(0)), builder.CreateICmpSLT(index, len));
         EmitRuntimeAssert(inBounds, "Index out of bounds accessing '" + structVarName + "::" + fieldName + "'");
@@ -4280,8 +4216,8 @@ std::string Compiler::ResolveStaticTypeName(const std::shared_ptr<Node> &node)
             return info.elementLangType + "[" + (info.isDynamic ? std::string("dyn") : std::to_string(info.length)) + "]";
         }
 
-        if (m_structs.IsStructVar(varName))
-            return m_structs.varToType.at(varName);
+        if (m_module->structs.IsStructVar(varName))
+            return m_module->structs.varToType.at(varName);
 
         VarInfo* var = FindVariable(varName);
         if (!var)
@@ -4316,8 +4252,8 @@ std::string Compiler::ResolveStaticTypeName(const std::shared_ptr<Node> &node)
     {
         if (auto* callee = dynamic_cast<VarAccessNode*>(call->GetNodeToCall().get()); callee && !callee->GetIsNamespaced())
         {
-            auto it = m_functions.find(std::get<std::string>(callee->GetVarNameToken().GetValue()));
-            if (it != m_functions.end())
+            auto it = m_module->functions.find(std::get<std::string>(callee->GetVarNameToken().GetValue()));
+            if (it != m_module->functions.end())
                 return LLVMTypeToString(it->second.function->getReturnType());
         }
 

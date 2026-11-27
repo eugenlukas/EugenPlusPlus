@@ -7,10 +7,21 @@
 #include <llvm/IR/Value.h>
 #include <iostream>
 
+struct RuntimeFunctions
+{
+    llvm::Function* exit = nullptr;
+    llvm::Function* concat = nullptr;
+    llvm::Function* malloc = nullptr;
+    llvm::Function* intToStr = nullptr;
+    llvm::Function* free = nullptr;
+    llvm::Function* printf = nullptr;
+    llvm::Function* strlen = nullptr;
+};
+
 class BuiltinFunction
 {
 public:
-    ~BuiltinFunction() = default;
+    virtual ~BuiltinFunction() = default;
     BuiltinFunction(llvm::Function* func)
     {
         if (func == nullptr)
@@ -20,6 +31,13 @@ public:
     }
 
     virtual llvm::Value* Codegen(llvm::IRBuilder<>& builder, std::vector<llvm::Value*> args) = 0;
+    // Same as Codegen, but also gets the source-level type name of every argument ("char", "bool", ... or "" if unknown), for builtins where the
+    // LLVM type isn't enough (a char is an i8 like u8). By default it ignores the names
+    virtual llvm::Value* CodegenWithTypes(llvm::IRBuilder<>& builder, std::vector<llvm::Value*> args, const std::vector<std::string>& langTypes)
+    {
+        return Codegen(builder, std::move(args));
+    }
+
     virtual std::string GetName() const = 0;
 
 protected:
@@ -29,12 +47,15 @@ protected:
 class BuiltinPrint : public BuiltinFunction
 {
 public:
-    using BuiltinFunction::BuiltinFunction;
+    BuiltinPrint(llvm::Function* printfFunc, bool newLine) : BuiltinFunction(printfFunc), m_newLine(newLine) {}
     llvm::Value* Codegen(llvm::IRBuilder<>& builder, std::vector<llvm::Value*> args) override
     {
+        const std::string end = m_newLine ? "\n" : "";
+        const char* name = m_newLine ? "println" : "print";
+
         if (args.size() != 1)
         {
-            std::cerr << "print expects 1 argument\n";
+            std::cerr << name << " expects 1 argument\n";
             return nullptr;
         }
 
@@ -46,7 +67,7 @@ public:
         // string
         if (arg->getType() == builder.getInt8Ty()->getPointerTo())
         {
-            formatStr = builder.CreateGlobalStringPtr("%s", "fmt");
+            formatStr = builder.CreateGlobalStringPtr("%s" + end, "fmt");
             return builder.CreateCall(func, { formatStr, arg });
         }
 
@@ -56,7 +77,7 @@ public:
             llvm::Value* trueStr  = builder.CreateGlobalStringPtr("true",  "trueStr");
             llvm::Value* falseStr = builder.CreateGlobalStringPtr("false", "falseStr");
             llvm::Value* selected = builder.CreateSelect(arg, trueStr, falseStr, "boolStr");
-            formatStr = builder.CreateGlobalStringPtr("%s", "fmt");
+            formatStr = builder.CreateGlobalStringPtr("%s" + end, "fmt");
             return builder.CreateCall(func, { formatStr, selected });
         }
 
@@ -68,7 +89,7 @@ public:
             if (intTy->getBitWidth() < 32)
                 arg = builder.CreateZExt(arg, builder.getInt32Ty(), "promote");
 
-            formatStr = builder.CreateGlobalStringPtr("%d", "fmt");
+            formatStr = builder.CreateGlobalStringPtr("%d" + end, "fmt");
             return builder.CreateCall(func, { formatStr, arg });
         }
 
@@ -78,78 +99,31 @@ public:
             // float must be widened to double
             if (arg->getType()->isFloatTy())
                 arg = builder.CreateFPExt(arg, builder.getDoubleTy(), "promoteFP");
-            formatStr = builder.CreateGlobalStringPtr("%g", "fmt");
+            formatStr = builder.CreateGlobalStringPtr("%g" + end, "fmt");
             return builder.CreateCall(func, { formatStr, arg });
         }
 
-        std::cerr << "Unsupported type in print!\n";
+        std::cerr << "Unsupported type in " << name << "!\n";
         return nullptr;
     }
 
-    std::string GetName() const override { return "<built-in function 'print'>"; }
-};
-
-class BuiltinPrintln : public BuiltinFunction
-{
-public:
-    using BuiltinFunction::BuiltinFunction;
-    llvm::Value* Codegen(llvm::IRBuilder<>& builder, std::vector<llvm::Value*> args) override
+    // char is an i8 like u8 / i8, only the source-level type says it prints as a character
+    llvm::Value* CodegenWithTypes(llvm::IRBuilder<>& builder, std::vector<llvm::Value*> args, const std::vector<std::string>& langTypes) override
     {
-        if (args.size() != 1)
+        if (args.size() == 1 && langTypes.size() == 1 && langTypes[0] == "char")
         {
-            std::cerr << "print expects 1 argument\n";
-            return nullptr;
+            llvm::Value* promoted = builder.CreateZExt(args[0], builder.getInt32Ty(), "charPromote");
+            llvm::Value* formatStr = builder.CreateGlobalStringPtr(m_newLine ? "%c\n" : "%c", "fmt");
+            return builder.CreateCall(func, { formatStr, promoted });
         }
 
-        llvm::Value* arg = args[0];
-        llvm::LLVMContext& context = builder.getContext();
-
-        llvm::Value* formatStr;
-
-        // string
-        if (arg->getType() == builder.getInt8Ty()->getPointerTo())
-        {
-            formatStr = builder.CreateGlobalStringPtr("%s\n", "fmt");
-            return builder.CreateCall(func, { formatStr, arg });
-        }
-
-        // bool (i1) -> print "true"/"false" text, not 1/0
-        if (arg->getType()->isIntegerTy(1))
-        {
-            llvm::Value* trueStr  = builder.CreateGlobalStringPtr("true",  "trueStr");
-            llvm::Value* falseStr = builder.CreateGlobalStringPtr("false", "falseStr");
-            llvm::Value* selected = builder.CreateSelect(arg, trueStr, falseStr, "boolStr");
-            formatStr = builder.CreateGlobalStringPtr("%s\n", "fmt");
-            return builder.CreateCall(func, { formatStr, selected });
-        }
-
-        // int
-        if (arg->getType()->isIntegerTy())
-        {
-            auto* intTy = llvm::cast<llvm::IntegerType>(arg->getType());
-
-            if (intTy->getBitWidth() < 32)
-                arg = builder.CreateZExt(arg, builder.getInt32Ty(), "promote");
-
-            formatStr = builder.CreateGlobalStringPtr("%d\n", "fmt");
-            return builder.CreateCall(func, { formatStr, arg });
-        }
-
-        // float / double
-        if (arg->getType()->isFloatingPointTy())
-        {
-            // float must be widened to double
-            if (arg->getType()->isFloatTy())
-                arg = builder.CreateFPExt(arg, builder.getDoubleTy(), "promoteFP");
-            formatStr = builder.CreateGlobalStringPtr("%g\n", "fmt");
-            return builder.CreateCall(func, { formatStr, arg });
-        }
-
-        std::cerr << "Unsupported type in println!\n";
-        return nullptr;
+        return Codegen(builder, std::move(args));
     }
 
-    std::string GetName() const override { return "<built-in function 'println'>"; }
+    std::string GetName() const override { return m_newLine ? "<built-in function 'println'>" : "<built-in function 'print'>"; }
+
+private:
+    bool m_newLine = false;
 };
 
 class BuiltinFree : public BuiltinFunction
