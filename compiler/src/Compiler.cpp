@@ -3411,17 +3411,17 @@ void Compiler::RegisterBuiltins()
             return newLen;
         });
 
-        // arr::pop() dyn arrays: Removes and returns the last element
-        m_builtins.AddMemberMethod("array", "pop", [](Compiler& c, MemberCallContext& ctx) -> llvm::Value*
+        // arr::pop_back() dyn arrays: Removes and returns the last element
+        m_builtins.AddMemberMethod("array", "pop_back", [](Compiler& c, MemberCallContext& ctx) -> llvm::Value*
         {
             if (!ctx.arrayInfo->isDynamic)
             {
-                std::cerr << "Method error: '" << ctx.ownerName << "::pop()' -> cannot pop from a fixed-size array\n";
+                std::cerr << "Method error: '" << ctx.ownerName << "::pop_back()' -> cannot pop from a fixed-size array\n";
                 return nullptr;
             }
             if (!ctx.node->GetArgNodes().empty())
             {
-                std::cerr << "Method error: '" << ctx.ownerName << "::pop()' -> takes no arguments\n";
+                std::cerr << "Method error: '" << ctx.ownerName << "::pop_back()' -> takes no arguments\n";
                 return nullptr;
             }
 
@@ -3432,6 +3432,63 @@ void Compiler::RegisterBuiltins()
             llvm::Value* base = c.builder.CreateLoad(llvm::PointerType::get(elemTy, 0), ctx.ownerVar->alloca, ctx.ownerName);
             llvm::Value* elemPtr = c.builder.CreateGEP(elemTy, base, newLen, ctx.ownerName + "PopPtr");
             llvm::Value* popped = c.builder.CreateLoad(elemTy, elemPtr, ctx.ownerName + "Popped");
+
+            c.builder.CreateStore(newLen, ctx.arrayInfo->lengthAlloca);
+
+            return popped;
+        });
+
+        m_builtins.AddMemberMethod("array", "pop", [](Compiler& c, MemberCallContext& ctx) -> llvm::Value*
+        {
+            if (!ctx.arrayInfo->isDynamic)
+            {
+                std::cerr << "Method error: '" << ctx.ownerName << "::pop()' -> cannot pop from a fixed-size array\n";
+                return nullptr;
+            }
+            if (ctx.node->GetArgNodes().size() != 1)
+            {
+                std::cerr << "Method error: '" << ctx.ownerName << "::pop()' -> takes in 1 argument as index\n";
+                return nullptr;
+            }
+
+            llvm::Value* index = c.CompileNode(ctx.node->GetArgNodes()[0]);
+            if (!index)
+            {
+                std::cerr << "Method error: '" << ctx.ownerName << "::pop()' -> could not compile the index to an llvm::Value\n";
+                return nullptr;
+            }
+            if (index->getType() != c.builder.getInt32Ty())
+            {
+                index = c.builder.CreateIntCast(index, c.builder.getInt32Ty(), true, "idxCast");
+            }
+
+            llvm::Value* curLen = c.builder.CreateLoad(c.builder.getInt32Ty(), ctx.arrayInfo->lengthAlloca, ctx.ownerName + "Len");
+
+            // Bounds check: 0 <= index < curLen
+            llvm::Value* inBounds = c.builder.CreateICmpULT(index, curLen, "inBounds");
+            c.EmitRuntimeAssert(inBounds, "Runtime error: index out of bounds in '" + ctx.ownerName + "::pop()'");
+
+            llvm::Type* elemTy = ctx.arrayInfo->elementType;
+            llvm::Value* newLen = c.builder.CreateSub(curLen, c.builder.getInt32(1), ctx.ownerName + "NewLen");
+
+            llvm::Value* base = c.builder.CreateLoad(llvm::PointerType::get(elemTy, 0), ctx.ownerVar->alloca, ctx.ownerName);
+
+            llvm::Value* popPtr = c.builder.CreateGEP(elemTy, base, index, ctx.ownerName + "PopPtr");
+            llvm::Value* popped = c.builder.CreateLoad(elemTy, popPtr, ctx.ownerName + "Popped");
+
+            llvm::Value* nextIdx = c.builder.CreateAdd(index, c.builder.getInt32(1), "nextIdx");
+            llvm::Value* srcPtr = c.builder.CreateGEP(elemTy, base, nextIdx, "shiftSrc");
+
+            llvm::Value* elemsToMove = c.builder.CreateSub(newLen, index, "elemsToMove");
+
+            const llvm::DataLayout& dl = c.module->getDataLayout();
+            uint64_t elemSizeBytes = dl.getTypeAllocSize(elemTy);
+            llvm::Align elemAlign = dl.getABITypeAlign(elemTy);
+
+            llvm::Value* elemsToMove64 = c.builder.CreateZExt(elemsToMove, c.builder.getInt64Ty(), "elemsToMove64");
+            llvm::Value* bytesToMove = c.builder.CreateMul(elemsToMove64, c.builder.getInt64(elemSizeBytes), "bytesToMove");
+
+            c.builder.CreateMemMove(popPtr, elemAlign, srcPtr, elemAlign, bytesToMove);
 
             c.builder.CreateStore(newLen, ctx.arrayInfo->lengthAlloca);
 

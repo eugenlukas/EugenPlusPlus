@@ -16,13 +16,20 @@ using namespace std::chrono_literals;
 int main(int argc, char** argv)
 {
     std::string text;
-    if (argc < 2)
+    std::string_view buildArg = argv[1];
+    if (buildArg != "build" && buildArg != "run")
+    {
+        std::string error = std::string("'") + argv[1] + "' is not a valid build option. Use 'build' or 'run'\n";
+        fmt::print(stderr, fmt::fg(fmt::color::indian_red) | fmt::emphasis::bold, error);
+        return 1;
+    }
+    if (argc < 3)
     {
         std::cout << "No file to compile was given!\n";
         return 1;
     }
 
-    std::filesystem::path filepath = argv[1];
+    std::filesystem::path filepath = argv[2];
     std::string filename = filepath.filename().replace_extension("");
 
     // Check if the file exists and is a regular file
@@ -54,7 +61,7 @@ int main(int argc, char** argv)
     auto t1 = std::chrono::high_resolution_clock::now();
 
     // Generate tokens
-    Lexer lexer(std::filesystem::path(argv[1]).filename().string(), text);
+    Lexer lexer(std::filesystem::path(argv[2]).filename().string(), text);
     MakeTokensResult tokenResult = lexer.MakeTokens();
     if (tokenResult.error != nullptr)
     {
@@ -111,4 +118,27 @@ int main(int argc, char** argv)
     compiler.EmitObjectFile(absoluteFilepathNoEndfileExtension.string() + ".o");
     if(!bareMetal && !Helper::argv_has(argc, argv, "--o"))
         compiler.LinkObjectFile(absoluteFilepathNoEndfile, filename);
+
+
+    // run file when wished
+    if (buildArg == "run")
+    {
+        if (bareMetal || Helper::argv_has(argc, argv, "--o"))
+        {
+            fmt::print(fmt::fg(fmt::color::yellow) | fmt::emphasis::bold, "Cannot use build option 'run' when using option '--o' or '--baremetal'\n");
+            return 0;
+        }
+
+        std::filesystem::path exePath = std::filesystem::path(absoluteFilepathNoEndfile) / "program";
+#ifdef _WIN32
+        exePath += ".exe";
+#endif
+
+        std::string runCmd = "\"" + exePath.make_preferred().string() + "\"";
+
+        std::cout << "\n";
+
+        int exitCode = std::system(runCmd.c_str());
+        return exitCode;
+    }
 }
